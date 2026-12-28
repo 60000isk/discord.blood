@@ -49,7 +49,7 @@ fn request(path: str, body: str, token: str, remaining: u64, method: http.Method
     let url = "https://discord.com/api/v10/$path"
     let base = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout { total_ms: remaining })
     let req = if body.is_empty() { move base } else { base.with_json_body(body) }
-    let agent = req.with_header("User-Agent", "DiscordBot (https://github.com/loserxxxxx/discord.blood, 1.0.0-alpha.7)") ?? fail Error.Config
+    let agent = req.with_header("User-Agent", "DiscordBot (https://github.com/60000isk/discord.blood, 1.0.0-alpha.7)") ?? fail Error.Config
     let request = if token.is_empty() { move agent } else {
         agent.with_header("Authorization", "Bot $token") ?? fail Error.Config
     }

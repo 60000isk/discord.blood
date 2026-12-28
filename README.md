@@ -42,7 +42,7 @@ Both packages ship from this repo. The voice demo stays muted unless you opt int
 Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and its native toolchain. Tested on Windows x64. Run from the repo root.
 
 ```sh
-git clone https://github.com/loserxxxxx/discord.blood.git
+git clone https://github.com/60000isk/discord.blood.git
 cd discord.blood
 blood pkg fetch
 blood check
@@ -69,7 +69,7 @@ Package {
     name: "ping"
     entry: "ping.main"
     deps: [
-        Dep { name: "discord", source: .Git { url: "https://github.com/loserxxxxx/discord.blood.git", tag: "v1.0.0-alpha.7" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "discord", source: .Git { url: "https://github.com/60000isk/discord.blood.git", tag: "v1.0.0-alpha.7" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     grants: [
         Grant { via: ["discord", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
