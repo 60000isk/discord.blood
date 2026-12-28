@@ -1,0 +1,121 @@
+namespace discord
+
+@derive(Copy)
+struct VoiceClock {
+    next: u64 = 0,
+    interval: u64 = 0,
+    sequence: i64 = -1,
+    waiting: bool = false,
+    connected: bool = false,
+    selected: bool = false,
+}
+
+fn notify_stage(state: Session, c: Client, token: str, kind: EventType, mut limits: Limits)
+    needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let guild = state.voice.guild
+    let channel = state.voice.channel
+    let data = std.json.Value.parse("{\"guild_id\":\"$guild\",\"channel_id\":\"$channel\"}") ?? fail Error.Gateway
+    run_actions(mut limits, c, Event { kind, data }, token, state.cache)?
+}
+
+fn disconnect_stage(mut conn: http.WsConn, mut state: Session, c: Client, token: str)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
+    let payload = stage_request(state.voice.guild, .None)?
+    conn.send_text(payload, std.sys.Clock.now() + 3000000000) ?? fail Error.Transport
+    let limits = state.limits
+    notify_stage(state, c, token, .StageDisconnected, mut limits) ?? ()
+    state.limits = limits
+    state.voice = Voice { user: state.voice.user.clone() }
+}
+
+fn stage_heartbeat(mut clock: VoiceClock, now: u64) -> str fails { Error } {
+    if clock.waiting || clock.interval == 0 { fail Error.Transport }
+    clock.next = now + clock.interval
+    clock.waiting = true
+    let nonce = now / 1000000
+    let seq = clock.sequence
+    "{\"op\":3,\"d\":{\"t\":$nonce,\"seq_ack\":$seq}}"
+}
+
+fn stage_frame(mut clock: VoiceClock, text: str)
+    -> Option<std.json.Value> needs { std.sys.Clock } fails { Error } {
+    let packet = std.json.Value.parse(text) ?? fail Error.Gateway
+    let opcode = packet.get("op") ?? fail Error.Gateway
+    let op = opcode.as_u64() ?? fail Error.Gateway
+    if packet.get_view("seq") is .Some(seq) {
+        if seq.as_i64() is .Some(n) { clock.sequence = n }
+    }
+    if op == 6 { clock.waiting = false }
+    if op == 8 {
+        let hello = packet.get("d") ?? fail Error.Gateway
+        let interval = hello.get("heartbeat_interval") ?? fail Error.Gateway
+        let ms = interval.as_f64() ?? fail Error.Gateway
+        if ms < 100.0 || ms > 300000.0 { fail Error.Gateway }
+        clock.interval = ms.to_u64() * 1000000
+        clock.next = std.sys.Clock.now() + clock.interval
+    }
+    if op == 2 {
+        let ready = packet.get("d") ?? fail Error.Gateway
+        if clock.selected { fail Error.Gateway }
+        return .Some(ready)
+    }
+    if op == 4 {
+        let desc = packet.get("d") ?? fail Error.Gateway
+        if !clock.selected || clock.interval == 0 || string_field(desc, "mode") != "aead_xchacha20_poly1305_rtpsize" {
+            fail Error.Gateway
+        }
+        if desc.get_view("dave_protocol_version") is .Some(version) {
+            if version.as_u64() != .Some(0) { fail Error.Gateway }
+        }
+        clock.connected = true
+    }
+    .None
+}
+
+// A muted, self-deafened Stage participant. No audio packets are encoded or decoded.
+fn listen_stage(mut conn: http.WsConn, mut state: Session, c: Client, token: str, jitter: u64)
+    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
+    fails { Error } {
+    let url = voice_host(state.voice.endpoint)?
+    let socket = http.WsConn.connect(url, [], .None, http.WsDialConfig { connect_timeout_ms: 4000 }) ?? fail Error.Transport
+    defer socket.abort()
+    let fd = std.sys.Net.socket(.V4, .Datagram) ?? fail Error.Transport
+    defer std.sys.Net.close_quiet(move fd)
+    let identify = voice_identify(state.voice)
+    socket.send_text(identify, std.sys.Clock.now() + 3000000000) ?? fail Error.Transport
+    state.voice.secret = ""
+    let clock = VoiceClock {}
+    let end = std.sys.Clock.now() + 12000000000
+    while !state.voice.changed {
+        let now = std.sys.Clock.now()
+        if !clock.connected && now >= end { fail Error.Transport }
+        if clock.next != 0 && now >= clock.next {
+            let beat = stage_heartbeat(mut clock, now)?
+            socket.send_text(beat, now + 2000000000) ?? fail Error.Transport
+        }
+        let item = try { socket.next_event(std.sys.Clock.now() + 10000000)? } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => .None,
+            _ => fail Error.Transport,
+        }
+        if item is .Some(event) {
+            match event {
+                .Message(.Text(text)) => {
+                    let before = clock.connected
+                    if stage_frame(mut clock, text)? is .Some(ready) {
+                        let out = discover(fd, ready)?
+                        clock.selected = true
+                        socket.send_text(out, std.sys.Clock.now() + 3000000000) ?? fail Error.Transport
+                    }
+                    if !before && clock.connected {
+                        let limits = state.limits
+                        notify_stage(state, c, token, .StageConnected, mut limits) ?? ()
+                        state.limits = limits
+                    }
+                },
+                .Closed(_) => fail Error.Transport,
+                _ => (),
+            }
+        }
+        pump(mut conn, mut state, c, token, jitter, true)?
+    }
+}

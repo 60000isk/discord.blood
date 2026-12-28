@@ -1,0 +1,114 @@
+namespace discord
+
+test "only Stage channels pass the join check" {
+    let stage = std.json.Value.parse("{\"type\":13,\"guild_id\":\"2\",\"id\":\"3\"}")?
+    let regular = std.json.Value.parse("{\"type\":2,\"guild_id\":\"2\",\"id\":\"3\"}")?
+    assert stage_channel(stage, "2", "3")
+    assert !stage_channel(regular, "2", "3")
+    assert !stage_channel(stage, "9", "3")
+    let join = std.json.Value.parse(stage_request("2", .Some("3"))?)?.get("d")?
+    assert join.get("self_mute")?.as_bool() == .Some(true)
+    assert join.get("self_deaf")?.as_bool() == .Some(true)
+    assert std.json.Value.parse(stage_request("2", .None)?)?.get("d")?.get("channel_id")?.is_null()
+}
+
+test "voice handshake pairs events in either order and ignores unrelated users" {
+    let server = std.json.Value.parse("{\"guild_id\":\"1\",\"endpoint\":\"stage.discord.media:443\",\"token\":\"test\"}")?
+    let me = std.json.Value.parse("{\"guild_id\":\"1\",\"user_id\":\"2\",\"channel_id\":\"3\",\"session_id\":\"s\"}")?
+    let other = std.json.Value.parse("{\"guild_id\":\"1\",\"user_id\":\"4\",\"channel_id\":\"3\",\"session_id\":\"x\"}")?
+    for first in [true, false] {
+        let v = Voice { guild: "1", user: "2", channel: "3" }
+        voice_update(mut v, "VOICE_STATE_UPDATE", other)
+        assert v.session.is_empty()
+        if first { voice_update(mut v, "VOICE_SERVER_UPDATE", server) }
+        voice_update(mut v, "VOICE_STATE_UPDATE", me)
+        if !first { voice_update(mut v, "VOICE_SERVER_UPDATE", server) }
+        assert voice_ready(v)
+        assert voice_host(v.endpoint)? == "wss://stage.discord.media/?v=8"
+        let data = std.json.Value.parse(voice_identify(v))?.get("d")?
+        assert string_field(data, "session_id") == "s"
+        assert data.get("max_dave_protocol_version")?.as_u64() == .Some(0)
+        voice_update(mut v, "VOICE_STATE_UPDATE", std.json.Value.parse("{\"guild_id\":\"1\",\"user_id\":\"2\",\"channel_id\":null}")?)
+        assert !voice_ready(v)
+    }
+}
+
+test "voice token destination validation rejects other hosts" {
+    for url in ["invalid.test", "host.example/path.discord.gg", "discord.media@evil.test", "stage.discord.gg.invalid"] {
+        let rejected = try {
+            let _ = voice_host(url)?
+            false
+        } catch { Error.Config => true, _ => ? }
+        assert rejected
+    }
+}
+
+test "UDP discovery validates packet identity and selects the returned port" {
+    let request = discovery_packet(123)
+    assert request.len() == 74
+    assert request.view_of()[1] == 1
+    let reply = std.bytes.Bytes.new()
+    reply.push_u16_be(2)
+    reply.push_u16_be(70)
+    reply.push_u32_be(123)
+    reply.push_str("203.0.113.7")
+    while reply.len() < 72 { reply.push_byte(0) }
+    reply.push_u16_be(50000)
+    let selection = std.json.Value.parse(select_udp(reply, 123)?)?.get("d")?.get("data")?
+    assert selection.get("port")?.as_u64() == .Some(50000)
+    assert string_field(selection, "address") == "203.0.113.7"
+    let rejected = try {
+        let _ = select_udp(reply, 124)?
+        false
+    } catch { Error.Gateway => true, _ => ? }
+    assert rejected
+}
+
+test "Stage heartbeat tracks the voice sequence separately from the Gateway" {
+    provide { std.sys.Clock.Test } {
+        let clock = VoiceClock {}
+        let _ = stage_frame(mut clock, "{\"op\":8,\"d\":{\"heartbeat_interval\":41250.0}}")?
+        assert clock.interval == 41250000000
+        let _ = stage_frame(mut clock, "{\"op\":5,\"seq\":7,\"d\":{}}")?
+        let packet = std.json.Value.parse(stage_heartbeat(mut clock, 1000000)?)?
+        assert packet.get("d")?.get("seq_ack")?.as_u64() == .Some(7)
+        assert clock.waiting
+        let _ = stage_frame(mut clock, "{\"op\":6,\"d\":{\"t\":1}}")?
+        assert !clock.waiting
+        clock.selected = true
+        let _ = stage_frame(mut clock, "{\"op\":4,\"d\":{\"mode\":\"aead_xchacha20_poly1305_rtpsize\",\"dave_protocol_version\":0}}")?
+        assert clock.connected
+    }
+}
+
+test "Stage never claims support for encrypted DAVE sessions" {
+    provide { std.sys.Clock.Test } {
+        let clock = VoiceClock { selected: true, interval: 1000 }
+        let rejected = try {
+            let _ = stage_frame(mut clock, "{\"op\":4,\"d\":{\"mode\":\"aead_xchacha20_poly1305_rtpsize\",\"dave_protocol_version\":1}}")?
+            false
+        } catch { Error.Gateway => true, _ => ? }
+        assert rejected && !clock.connected
+    }
+}
+
+test "new dispatches surface message and reaction events" {
+    let state = Session { interval: 1000 }
+    let packet = "{\"op\":0,\"t\":\"MESSAGE_REACTION_ADD\",\"s\":22,\"d\":{\"user_id\":\"8\"}}"
+    if receive(mut state, packet, "", 1, 0, 0)? is .Dispatch(e) {
+        assert e.kind == .ReactionAdd
+        assert e.text("user_id") == "8"
+    } else { assert false }
+    let _ = receive(mut state, "{\"op\":0,\"t\":\"READY\",\"s\":23,\"d\":{\"user\":{\"id\":\"7\"}}}", "", 1, 0, 0)?
+    assert state.voice.user == "7"
+}
+
+test "configured Stage join opts into voice state events on Ready only" {
+    let c = Client.new(1)
+    c.join_stage(StageTarget { guild: "1", channel: "2" })?
+    assert c.intents == 129
+    let ready = Event { kind: .Ready, data: std.json.Value.parse("{}")? }
+    assert c.emit(ready)[0] is .JoinStage { .. }
+    let resumed = Event { kind: .Resumed, data: std.json.Value.parse("{}")? }
+    assert c.emit(resumed).is_empty()
+}

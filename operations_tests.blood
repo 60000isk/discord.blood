@@ -1,0 +1,121 @@
+namespace discord
+
+test "REST gets JSON without a request body and preserves bot auth" {
+    let limits = Limits {}
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_get("/api/v10/users/@me", 200, "{\"id\":\"42\"}")
+        let result = execute_operation(mut limits, "fake", .Me)?
+        assert string_field(result, "id") == "42"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[0].body is .Empty
+        assert requests[0].headers.get("Authorization") == .Some("Bot fake")
+    }
+}
+
+test "edit message suppresses mentions and deletion has no body" {
+    let limits = Limits {}
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        let path = "/api/v10/channels/1/messages/2"
+        http.ClientStubCtrl.on_patch(path, 200, "{}")
+        http.ClientStubCtrl.on_delete(path, 204, "")
+        let _ = execute_operation(mut limits, "fake", .Edit { channel: "1", id: "2", reply: Reply { content: "@everyone" } })?
+        let deleted = execute_operation(mut limits, "fake", .Delete { channel: "1", id: "2" })?
+        assert deleted.is_null()
+        let requests = http.ClientStubCtrl.requests()
+        if requests[0].body is .Json { data } {
+            assert data == "{\"content\":\"@everyone\",\"allowed_mentions\":{\"parse\":[]}}"
+        } else { assert false }
+        assert requests[1].method is .Delete
+        assert requests[1].body is .Empty
+    }
+}
+
+test "custom and unicode emoji are escaped as path segments" {
+    assert emoji_path("heart:123")? == "heart%3A123"
+    assert emoji_path("👍")? == "%F0%9F%91%8D"
+    assert emoji_path("a/b?")? == "a%2Fb%3F"
+    let now = std.time.Timestamp { ns: 0 }
+    let add = route_for(.React { channel: "1", id: "2", emoji: "heart:123" }, now)?
+    assert add.method is .Put
+    assert add.path == "channels/1/messages/2/reactions/heart%3A123/@me"
+    let remove = route_for(.RemoveReaction { channel: "1", id: "2", emoji: "👍", user: "5" }, now)?
+    assert remove.path == "channels/1/messages/2/reactions/%F0%9F%91%8D/5"
+    assert remove.method is .Delete
+}
+
+test "moderation uses the documented routes and UTC timeout" {
+    let now = std.time.Timestamp { ns: 0 }
+    let kick = route_for(.Kick { guild: "1", user: "2" }, now)?
+    assert kick.method is .Delete
+    assert kick.path == "guilds/1/members/2"
+    let ban = route_for(.Ban { guild: "1", user: "2", prune_seconds: 60 }, now)?
+    assert ban.method is .Put
+    assert ban.path == "guilds/1/bans/2"
+    assert ban.body == "{\"delete_message_seconds\":60}"
+    let timeout = route_for(.Timeout { guild: "1", user: "2", seconds: 60 }, now)?
+    assert timeout.method is .Patch
+    assert timeout.body.contains("1970-01-01T00:01:00")
+    let clear = route_for(.ClearTimeout { guild: "1", user: "2" }, now)?
+    assert clear.body == "{\"communication_disabled_until\":null}"
+    let disconnect = route_for(.MoveMember { guild: "1", user: "2", channel: .None }, now)?
+    assert disconnect.body == "{\"channel_id\":null}"
+}
+
+test "invalid operations fail before sending requests" {
+    let limits = Limits {}
+    let operations: Vec<Operation> = [
+        .Ban { guild: "1", user: "2", prune_seconds: 604801 },
+        .Timeout { guild: "1", user: "2", seconds: 2419201 },
+        .Delete { channel: "1/../../users", id: "2" },
+        .Messages { channel: "1", limit: 101 },
+        .SetPermissions { channel: "1", id: "2", target: .Member, bits: Overwrite { allow: 8, deny: 8 } },
+    ]
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        for operation in operations {
+            try {
+                let _ = execute_operation(mut limits, "fake", operation)?
+                assert false
+            } catch { Error.Config => { assert http.ClientStubCtrl.requests().is_empty() }, _ => ? }
+        }
+    }
+}
+
+test "permission precedence handles role unions and member denies" {
+    let roles: Vec<Overwrite> = [Overwrite { deny: 2048 }, Overwrite { allow: 2048 }]
+    let bits = channel_permissions(1024, Overwrite { deny: 2048 }, roles, Overwrite {})
+    assert has_permission(bits, .SendMessages)
+    assert !has_permission(channel_permissions(1024, Overwrite {}, roles, Overwrite { deny: 2048 }), .SendMessages)
+    assert has_permission(8, .ModerateMembers)
+    let data = std.json.Value.parse("{\"member\":{\"permissions\":\"2\"},\"app_permissions\":\"4\"}")?
+    let e = Event { kind: .InteractionCreate, data }
+    assert e.member_can(.KickMembers)
+    assert !e.member_can(.BanMembers)
+    assert e.app_can(.BanMembers)
+}
+
+test "permission API sends decimal strings and role assignments have empty bodies" {
+    let now = std.time.Timestamp { ns: 0 }
+    let set = route_for(.SetPermissions { channel: "1", id: "2", target: .Member, bits: Overwrite { allow: 1024, deny: 2048 } }, now)?
+    assert set.path == "channels/1/permissions/2"
+    assert set.body == "{\"type\":1,\"allow\":\"1024\",\"deny\":\"2048\"}"
+    let add = route_for(.AddRole { guild: "1", user: "2", role: "3" }, now)?
+    assert add.method is .Put
+    assert add.path == "guilds/1/members/2/roles/3"
+    assert add.body.is_empty()
+}
+
+fn react_test(event: Event) -> Action {
+    .Rest(.React { channel: event.text("channel_id"), id: event.text("id"), emoji: "ok:123" })
+}
+
+test "listeners can trigger native REST operations" {
+    let client = Client.new(1)
+    client.on(.MessageCreate, react_test)
+    let event = Event { kind: .MessageCreate, data: std.json.Value.parse("{\"channel_id\":\"1\",\"id\":\"2\"}")? }
+    let limits = Limits {}
+    provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_put("/api/v10/channels/1/messages/2/reactions/ok%3A123/@me", 204, "")
+        run_actions(mut limits, client, event, "fake")?
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+}

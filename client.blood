@@ -1,7 +1,7 @@
 namespace discord
 
 @derive(Copy, std.Eq)
-pub enum EventType { Ready, Resumed, MessageCreate, InteractionCreate }
+pub enum EventType { Ready, Resumed, MessageCreate, MessageUpdate, MessageDelete, ReactionAdd, ReactionRemove, InteractionCreate, VoiceStateUpdate, StageConnected, StageDisconnected }
 
 pub struct Event {
     kind: EventType,
@@ -23,7 +23,7 @@ pub fn Event.command_name(e: Event) -> str {
 }
 
 pub enum Action {
-    Ignore, Log(str), Reply(Reply), Send(str),
+    Ignore, JoinStage { guild: str, channel: str }, LeaveStage, Rest(Operation), Log(str), Reply(Reply), Send(str),
     Modal(Modal), Choices(Vec<Choice>),
     Defer { ephemeral: bool, finish: fn(Event) -> Reply },
 }
@@ -37,13 +37,23 @@ struct Listener {
     callback: Handler,
 }
 
+pub struct StageTarget { guild: str, channel: str }
+
 pub struct Client {
+    stage: Option<StageTarget> = .None,
     intents: u64,
     listeners: Vec<Listener>,
 }
 
 pub fn Client.new(intents: u64) -> Client {
     Client { intents, listeners: [] }
+}
+
+pub fn Client.join_stage(mut c: Client, target: StageTarget) fails { Error } {
+    let _ = checked(target.guild)?
+    let _ = checked(target.channel)?
+    c.intents = c.intents | 128
+    c.stage = .Some(target.clone())
 }
 
 pub fn Client.on(mut c: Client, kind: EventType, callback: fn(Event) -> Action) {
@@ -60,6 +70,11 @@ pub fn Client.emit(c: Client, event: Event) -> Vec<Action> {
 
 pub fn Client.emit_cached(c: Client, event: Event, cache: Cache) -> Vec<Action> {
     let actions: Vec<Action> = []
+    if event.kind == .Ready {
+        if c.stage is .Some(target) {
+            actions.push(.JoinStage { guild: target.guild.clone(), channel: target.channel.clone() })
+        }
+    }
     for listener in c.listeners {
         if listener.kind == event.kind {
             match listener.callback {

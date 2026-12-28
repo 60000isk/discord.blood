@@ -13,6 +13,11 @@ fn snowflake(id: str) -> bool {
 
 fn post(mut limits: Limits, path: str, body: str, token: str, method: http.Method = .Post)
     needs { http.Client, std.sys.Clock } fails { Error } {
+    let _ = exchange(mut limits, path, body, token, method)?
+}
+
+fn exchange(mut limits: Limits, path: str, body: str, token: str, method: http.Method)
+    -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { Error } {
     let callback = token.is_empty()
     let end = std.sys.Clock.now() + 2500000000
     let retries: u64 = 0
@@ -35,15 +40,16 @@ fn post(mut limits: Limits, path: str, body: str, token: str, method: http.Metho
             continue
         }
         if response.status < 200 || response.status >= 300 { fail Error.Status(response.status) }
-        return
+        return response
     }
 }
 
 fn request(path: str, body: str, token: str, remaining: u64, method: http.Method) -> http.ClientResponse
     needs { http.Client } fails { Error } {
     let url = "https://discord.com/api/v10/$path"
-    let req = http.ClientRequest.new(method, url).with_json_body(body).with_timeout(http.ClientTimeout { total_ms: remaining })
-    let agent = req.with_header("User-Agent", "DiscordBot (https://github.com/loserxxxxx/discord.blood, 1.0.0-alpha.4)") ?? fail Error.Config
+    let base = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout { total_ms: remaining })
+    let req = if body.is_empty() { move base } else { base.with_json_body(body) }
+    let agent = req.with_header("User-Agent", "DiscordBot (https://github.com/loserxxxxx/discord.blood, 1.0.0-alpha.5)") ?? fail Error.Config
     let request = if token.is_empty() { move agent } else {
         agent.with_header("Authorization", "Bot $token") ?? fail Error.Config
     }
@@ -65,12 +71,42 @@ pub fn register(token: str, target: Registration)
     }
 }
 
+@derive(Copy)
+pub struct Rest { limits: Limits = Limits {} }
+
+fn execute_operation(mut limits: Limits, token: str, operation: Operation)
+    -> std.json.Value needs { http.Client, std.sys.Clock } fails { Error } {
+    if token.is_empty() { fail Error.Config }
+    let route = route_for(operation, std.sys.Clock.wall())?
+    let response = exchange(mut limits, route.path, route.body, token, route.method)?
+    if response.body.is_empty() { return std.json.Value.parse("null") ?? fail Error.Transport }
+    std.json.Value.parse_bytes(response.body.view_of()) ?? fail Error.Transport
+}
+
+pub fn Rest.execute(mut rest: Rest, token: str, operation: Operation)
+    -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    provide { http.DnsLookup } {
+        provide { http.ClientFetch(http.ClientFetchConfig.default()) } {
+            execute_operation(mut rest.limits, token, operation)?
+        }
+    }
+}
+
 fn run_actions(mut limits: Limits, c: Client, event: Event, token: str, cache: Cache = Cache {})
     needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let actions = c.emit_cached(event, cache)
+    run_batch(mut limits, event, token, actions)?
+}
+
+fn run_batch(mut limits: Limits, event: Event, token: str, actions: Vec<Action>)
+    needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let answered = false
-    for action in c.emit_cached(event, cache) {
+    for action in actions {
         match action {
             .Ignore => (),
+            .JoinStage { .. } => (),
+            .LeaveStage => (),
+            .Rest(op) => { let _ = execute_operation(mut limits, token, op)? },
             .Log(line) => { std.sys.Stdio.write_out("$line\n") ?? () },
             .Send(content) => {
                 if event.kind == .MessageCreate {

@@ -1,0 +1,131 @@
+namespace discord
+
+@derive(Copy)
+pub enum Target { Role, Member }
+
+pub enum Operation {
+    Me, User(str), Guild(str), Channels(str), Channel(str), Roles(str),
+    Member { guild: str, user: str },
+    Messages { channel: str, limit: u64 },
+    Message { channel: str, id: str },
+    Create { channel: str, reply: Reply },
+    Edit { channel: str, id: str, reply: Reply },
+    Delete { channel: str, id: str },
+    React { channel: str, id: str, emoji: str },
+    Unreact { channel: str, id: str, emoji: str },
+    RemoveReaction { channel: str, id: str, emoji: str, user: str },
+    ClearReactions { channel: str, id: str },
+    Kick { guild: str, user: str },
+    Ban { guild: str, user: str, prune_seconds: u64 },
+    Unban { guild: str, user: str },
+    Timeout { guild: str, user: str, seconds: u64 },
+    ClearTimeout { guild: str, user: str },
+    AddRole { guild: str, user: str, role: str },
+    RemoveRole { guild: str, user: str, role: str },
+    SetPermissions { channel: str, id: str, target: Target, bits: Overwrite },
+    ClearPermissions { channel: str, id: str },
+    MoveMember { guild: str, user: str, channel: Option<str> },
+    Mute { guild: str, user: str, muted: bool },
+    Deafen { guild: str, user: str, deaf: bool },
+}
+
+struct Route { method: http.Method, path: str, body: str = "" }
+
+fn checked(id: str) -> str fails { Error } {
+    if !snowflake(id) || (std.num.parse_u64(id) ?? 0) == 0 { fail Error.Config }
+    id.clone()
+}
+
+fn emoji_path(emoji: str) -> str fails { Error } {
+    if !fits(emoji, 128) || emoji == "." || emoji == ".." { fail Error.Config }
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(emoji) {
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+    out.to_str() ?? fail Error.Config
+}
+
+fn message_path(channel: str, id: str) -> str fails { Error } {
+    let ch = checked(channel)?
+    let msg = checked(id)?
+    "channels/$ch/messages/$msg"
+}
+
+fn member_path(guild: str, user: str) -> str fails { Error } {
+    let g = checked(guild)?
+    let u = checked(user)?
+    "guilds/$g/members/$u"
+}
+
+fn role_path(guild: str, user: str, role: str) -> str fails { Error } {
+    let base = member_path(guild, user)?
+    let r = checked(role)?
+    "$base/roles/$r"
+}
+
+priv fn reaction_path(base: str, emoji: str, user: str) -> str fails { Error } {
+    let part = emoji_path(emoji)?
+    "$base/reactions/$part/$user"
+}
+
+fn channel_body(reply: Reply) -> str fails { Error } {
+    if reply.ephemeral || !reply.valid() { fail Error.BadReply }
+    reply_data(reply, false)
+}
+
+fn route_for(op: Operation, now: std.time.Timestamp) -> Route fails { Error } {
+    match op {
+        .Me => Route { method: .Get, path: "users/@me" },
+        .User(id) => Route { method: .Get, path: "users/${checked(id)?}" },
+        .Guild(id) => Route { method: .Get, path: "guilds/${checked(id)?}" },
+        .Channels(id) => Route { method: .Get, path: "guilds/${checked(id)?}/channels" },
+        .Channel(id) => Route { method: .Get, path: "channels/${checked(id)?}" },
+        .Roles(id) => Route { method: .Get, path: "guilds/${checked(id)?}/roles" },
+        .Member { guild, user } => Route { method: .Get, path: member_path(guild, user)? },
+        .Messages { channel, limit } => {
+            if limit < 1 || limit > 100 { fail Error.Config }
+            Route { method: .Get, path: "channels/${checked(channel)?}/messages?limit=$limit" }
+        },
+        .Message { channel, id } => Route { method: .Get, path: message_path(channel, id)? },
+        .Create { channel, reply } => Route { method: .Post, path: "channels/${checked(channel)?}/messages", body: channel_body(reply)? },
+        .Edit { channel, id, reply } => Route { method: .Patch, path: message_path(channel, id)?, body: channel_body(reply)? },
+        .Delete { channel, id } => Route { method: .Delete, path: message_path(channel, id)? },
+        .React { channel, id, emoji } => Route { method: .Put, path: reaction_path(message_path(channel, id)?, emoji, "@me")? },
+        .Unreact { channel, id, emoji } => Route { method: .Delete, path: reaction_path(message_path(channel, id)?, emoji, "@me")? },
+        .RemoveReaction { channel, id, emoji, user } => Route { method: .Delete, path: reaction_path(message_path(channel, id)?, emoji, checked(user)?)? },
+        .ClearReactions { channel, id } => Route { method: .Delete, path: "${message_path(channel, id)?}/reactions" },
+        .Kick { guild, user } => Route { method: .Delete, path: member_path(guild, user)? },
+        .Ban { guild, user, prune_seconds } => {
+            if prune_seconds > 604800 { fail Error.Config }
+            Route { method: .Put, path: "guilds/${checked(guild)?}/bans/${checked(user)?}", body: "{\"delete_message_seconds\":$prune_seconds}" }
+        },
+        .Unban { guild, user } => Route { method: .Delete, path: "guilds/${checked(guild)?}/bans/${checked(user)?}" },
+        .Timeout { guild, user, seconds } => {
+            if seconds < 1 || seconds > 2419200 { fail Error.Config }
+            let end = std.time.add(now, std.time.seconds(seconds.to_i64())) ?? fail Error.Config
+            let iso = std.time.format_rfc3339(end)
+            Route { method: .Patch, path: member_path(guild, user)?, body: "{\"communication_disabled_until\":\"$iso\"}" }
+        },
+        .ClearTimeout { guild, user } => Route { method: .Patch, path: member_path(guild, user)?, body: "{\"communication_disabled_until\":null}" },
+        .AddRole { guild, user, role } => Route { method: .Put, path: role_path(guild, user, role)? },
+        .RemoveRole { guild, user, role } => Route { method: .Delete, path: role_path(guild, user, role)? },
+        .SetPermissions { channel, id, target, bits } => {
+            if (bits.allow & bits.deny) != 0 { fail Error.Config }
+            let kind: u64 = if target is .Role { 0 } else { 1 }
+            let body = "{\"type\":$kind,\"allow\":\"${bits.allow}\",\"deny\":\"${bits.deny}\"}"
+            Route { method: .Put, path: "channels/${checked(channel)?}/permissions/${checked(id)?}", body }
+        },
+        .ClearPermissions { channel, id } => Route { method: .Delete, path: "channels/${checked(channel)?}/permissions/${checked(id)?}" },
+        .MoveMember { guild, user, channel } => {
+            if channel is .Some(id) { let _ = checked(id)? }
+            Route { method: .Patch, path: member_path(guild, user)?, body: "{\"channel_id\":${std.json.encode(channel)}}" }
+        },
+        .Mute { guild, user, muted } => Route { method: .Patch, path: member_path(guild, user)?, body: "{\"mute\":${std.json.encode(muted)}}" },
+        .Deafen { guild, user, deaf } => Route { method: .Patch, path: member_path(guild, user)?, body: "{\"deaf\":${std.json.encode(deaf)}}" },
+    }
+}

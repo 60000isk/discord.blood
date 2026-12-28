@@ -36,3 +36,12 @@ test "ping menu opens the note form and routes its submission" {
     let deferred = interaction("{\"type\":3,\"data\":{\"custom_id\":\"ping:actions\",\"values\":[\"defer\"]}}")?
     assert deferred is .Defer { .. }
 }
+
+test "message reaction targets the triggering message" {
+    let event = discord.Event { kind: .MessageCreate, data: std.json.Value.parse("{\"id\":\"99\",\"channel_id\":\"12\",\"content\":\"!react\"}")? }
+    if message(event) is .Rest(.React { channel, id, emoji }) {
+        assert channel == "12"
+        assert id == "99"
+        assert emoji == "👍"
+    } else { assert false }
+}

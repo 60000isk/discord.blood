@@ -56,8 +56,16 @@ fn command(event: discord.Event, cache: discord.Cache) -> discord.Action {
 }
 
 fn message(event: discord.Event) -> discord.Action {
+    if event.text("content") == "!react" {
+        return .Rest(.React { channel: event.text("channel_id"), id: event.text("id"), emoji: "👍" })
+    }
     if event.text("content") == "!ping" { return .Send("Pong!") }
     .Ignore
+}
+
+fn stage_status(event: discord.Event) -> discord.Action {
+    if event.kind == .StageConnected { return .Log("Stage connected (muted and deafened)") }
+    .Log("Stage disconnected")
 }
 
 pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
@@ -66,6 +74,13 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std
     if token.is_empty() {
         std.sys.Stdio.write_out("Set DISCORD_BOT_TOKEN before starting the bot.\n")?
         fail discord.Error.Config
+    }
+    if (std.sys.Env.arg(1) ?? "") == "whoami" {
+        let rest = discord.Rest {}
+        let user = rest.execute(token, .Me)?
+        let name = user.get("username") ?? fail discord.Error.Gateway
+        std.sys.Stdio.write_out("Bot: ${name.as_str() ?? "unknown"}\n")?
+        return
     }
     if (std.sys.Env.arg(1) ?? "") == "register" {
         let app = std.sys.Env.var_non_empty("DISCORD_APP_ID") ?? fail discord.Error.Config
@@ -81,6 +96,12 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std
     let messages = (std.sys.Env.var("DISCORD_MESSAGES") ?? "") == "1"
     let intents: u64 = if messages { 33281 } else { 1 }
     let client = discord.Client.new(intents)
+    if std.sys.Env.var_non_empty("DISCORD_STAGE_ID") is .Some(channel) {
+        let guild = std.sys.Env.var_non_empty("DISCORD_GUILD_ID") ?? fail discord.Error.Config
+        client.join_stage(discord.StageTarget { guild, channel })?
+        client.on(.StageConnected, stage_status)
+        client.on(.StageDisconnected, stage_status)
+    }
     client.on(.Ready, ready)
     client.on(.Resumed, ready)
     client.on_cached(.InteractionCreate, command)

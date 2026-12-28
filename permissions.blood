@@ -1,0 +1,52 @@
+namespace discord
+
+@derive(Copy)
+pub enum Permission {
+    KickMembers, BanMembers, Administrator, ManageChannels, ManageGuild,
+    AddReactions, ViewChannel, SendMessages, ManageMessages, ReadHistory,
+    Connect, Speak, MuteMembers, DeafenMembers, MoveMembers, ManageRoles, ModerateMembers,
+}
+
+pub fn Permission.bit(p: Permission) -> u64 {
+    match p {
+        .KickMembers => 2, .BanMembers => 4, .Administrator => 8,
+        .ManageChannels => 16, .ManageGuild => 32, .AddReactions => 64,
+        .ViewChannel => 1024, .SendMessages => 2048, .ManageMessages => 8192,
+        .ReadHistory => 65536, .Connect => 1048576, .Speak => 2097152,
+        .MuteMembers => 4194304, .DeafenMembers => 8388608, .MoveMembers => 16777216,
+        .ManageRoles => 268435456, .ModerateMembers => 1099511627776,
+    }
+}
+
+@derive(Copy)
+pub struct Overwrite { allow: u64 = 0, deny: u64 = 0 }
+
+fn apply_bits(base: u64, overwrite: Overwrite) -> u64 {
+    (base & ~overwrite.deny) | overwrite.allow
+}
+
+// Caller supplies the combined guild role bits and only applicable overwrites.
+pub fn channel_permissions(base: u64, everyone: Overwrite, roles: Vec<Overwrite>, member: Overwrite) -> u64 {
+    if (base & 8) != 0 { return base }
+    let merged = Overwrite {}
+    for role in roles {
+        merged.allow = merged.allow | role.allow
+        merged.deny = merged.deny | role.deny
+    }
+    apply_bits(apply_bits(apply_bits(base, everyone), merged), member)
+}
+
+pub fn has_permission(bits: u64, p: Permission) -> bool {
+    (bits & 8) != 0 || (bits & p.bit()) != 0
+}
+
+pub fn Event.member_can(e: Event, p: Permission) -> bool {
+    let member = e.data.get("member") ?? return false
+    let bits = std.num.parse_u64(string_field(member, "permissions")) ?? return false
+    has_permission(bits, p)
+}
+
+pub fn Event.app_can(e: Event, p: Permission) -> bool {
+    let bits = std.num.parse_u64(e.text("app_permissions")) ?? return false
+    has_permission(bits, p)
+}

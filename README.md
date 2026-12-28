@@ -1,6 +1,6 @@
 # discord.blood
 
-Build Discord bots in Blood. Alpha 4 adds select menus, text modals, autocomplete, deferred replies and in-memory caches for guilds, channels and members. The client uses Blood’s native WebSocket and HTTPS libraries. No Node.js, npm, public web server or tunnel is required.
+Build Discord bots in Blood. Alpha 5 adds typed REST operations, permissions, moderation, reactions, message editing and deletion, and experimental muted Stage connections. The client uses Blood’s native WebSocket and HTTPS libraries. No Node.js, npm, public web server or tunnel is required.
 
 ```blood
 fn command(event: discord.Event) -> discord.Action {
@@ -49,6 +49,8 @@ For macOS or Linux, change the output to `bot` and use `./bot`. Tests use native
 4. Run `./bot.exe register` to create or update the guild's `/ping` command. Run `./bot.exe` to connect, then try `/ping note:hello` and click **Ping again** for a private reply. Re-register after upgrading to enable autocomplete. Try typing `he` in the note option. The menu under the reply opens a note form or runs a deferred ping.
 5. Optional: enable Message Content Intent in the Portal and set `DISCORD_MESSAGES=1` before launching to try `!ping`. This opts into Guilds, Guild Messages and Message Content (33281). Default intents are Guilds only (1).
 
+Run `./bot.exe whoami` with just the token to check the authenticated bot name. With message mode enabled, try `!react` to add a thumbs-up. Grant Read Message History and Add Reactions for that example. Stage participation is opt-in as described below.
+
 ## Add to another project
 
 For a standalone project, use this `package.blood` with [main.blood](example/main.blood) and run `blood pkg lock`. Adjust the package name and entry for existing projects. In a workspace move the grants to `workspace.blood`. Blood requires explicit permissions for the native HTTP dependency tree.
@@ -58,7 +60,7 @@ Package {
     name: "ping"
     entry: "ping.main"
     deps: [
-        Dep { name: "discord", source: .Git { url: "https://github.com/loserxxxxx/discord.blood.git", tag: "v1.0.0-alpha.4" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "discord", source: .Git { url: "https://github.com/loserxxxxx/discord.blood.git", tag: "v1.0.0-alpha.5" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     grants: [
         Grant { via: ["discord", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -81,7 +83,7 @@ Pass the resulting JSON to `discord.Registration.definition`. The builder accept
 
 Use `embed.add_field(discord.Field { name: "Status", value: "Online" })` for fields. Interaction replies support up to ten embeds and one row of five buttons. Button styles 1–4 map to primary, secondary, success and danger. Use unique custom IDs. A click arrives as `.InteractionCreate` with `event.custom_id()`. Check permissions in your handler before performing privileged actions.
 
-`reply.valid()` checks common payload limits before sending. Length checks count UTF-8 bytes conservatively. The low-level `discord.message` function only serializes. Channel `.Send` remains text-only.
+`reply.valid()` checks common payload limits before sending. Length checks count UTF-8 bytes conservatively. The low-level `discord.message` function only serializes. Channel `.Send` remains text-only. Use `.Rest(.Create { channel, reply })` for rich channel messages.
 
 ### Autocomplete, menus and modals
 
@@ -118,6 +120,64 @@ Listeners are named Blood functions of type `fn(discord.Event) -> discord.Action
 
 All listeners can return `.Ignore` or `.Log(text)`. Only the first interaction reply is sent. Message events from bots are filtered. Replies and sends disable automatic mentions. Text helpers return an empty string for missing fields.
 
+## Native REST operations
+
+Use a single `discord.Rest` per caller to retain cooldowns. The [example entry point](example/main.blood) shows the required services. `execute` returns a JSON value, including JSON null for empty responses. A non-success status raises `discord.Error.Status(code)`. The client validates IDs, chooses the route and HTTP method, and adds the bot authorization header.
+
+```blood
+let rest = discord.Rest {}
+let me = rest.execute(token, .Me)?
+let recent = rest.execute(token, .Messages { channel: channel_id, limit: 10 })?
+```
+
+To run an operation inside a listener, return `.Rest(operation)`. This shares the client's limiter and discards the response body. It does not acknowledge an interaction. Use a separate reply listener for interactions, and register that listener first.
+
+```blood
+fn react(event: discord.Event) -> discord.Action {
+    if event.text("content") == "!react" {
+        return .Rest(.React {
+            channel: event.text("channel_id"),
+            id: event.text("id"),
+            emoji: "👍",
+        })
+    }
+    .Ignore
+}
+```
+
+See [the operation definitions](operations.blood) for every argument and [request tests](operations_tests.blood) for examples.
+
+| Area | Operations |
+| --- | --- |
+| Lookups | Me, User, Guild, Channels, Channel, Roles, Member, Messages, Message |
+| Messages | Create, Edit, Delete |
+| Reactions | React, Unreact, RemoveReaction, ClearReactions |
+| Moderation | Kick, Ban, Unban, Timeout, ClearTimeout |
+| Roles and channel overrides | AddRole, RemoveRole, SetPermissions, ClearPermissions |
+| Member voice controls | MoveMember, Mute, Deafen |
+
+Create and Edit accept `discord.Reply` with automatic mentions disabled. Channel messages cannot be ephemeral. Pass raw Unicode or `name:id` for emoji. Ban accepts `prune_seconds` from 0 to 604800. A timeout lasts 1 second to 28 days. MoveMember with `channel: .None` disconnects the member. All changes affect real Discord resources when executed with credentials. The example enables no moderation commands.
+
+### Permissions
+
+For guild interactions, check both `event.member_can(.BanMembers)` and `event.app_can(.BanMembers)` before authorizing a ban. Missing permission fields fail closed. The framework does not automatically authorize commands on behalf of their callers. Check role hierarchy, target and server policy separately. Discord enforces its own permissions.
+
+Use `discord.has_permission(bits, permission)` for a mask, or `discord.channel_permissions(base, everyone, roles, member)` to apply channel overrides to combined guild role bits. Supply only applicable role overrides. Administrator bypasses overrides. These helpers cover bit masks, not ownership, hierarchy, timeouts or implicit channel restrictions. SetPermissions replaces a target's override with decimal allow and deny masks. See [Discord permissions](https://docs.discord.com/developers/topics/permissions).
+
+### Gateway events and Stage connections
+
+The client emits `.MessageUpdate`, `.MessageDelete`, `.ReactionAdd`, `.ReactionRemove` and `.VoiceStateUpdate` in addition to the events above. Use the Guild Messages (512), Guild Message Reactions (1024) and Guild Voice States (128) intent bits as appropriate. Update payloads may be partial.
+
+**Experimental Stage support only.** Set `DISCORD_GUILD_ID` and `DISCORD_STAGE_ID` before launching the example. Use a test Stage channel and grant View Channel and Connect. Leave the Stage variable unset to disable the feature.
+
+```blood
+client.join_stage(discord.StageTarget { guild: guild_id, channel: stage_id })?
+```
+
+This enables the voice state intent and requests a join on READY. Alternatively, with that intent enabled, return `.JoinStage { guild, channel }` or `.LeaveStage` from a regular event listener. The client checks the channel type, waits for both Gateway voice events, opens the voice WebSocket, performs IPv4 UDP discovery and negotiates a session. It emits `.StageConnected` upon receiving the session description and `.StageDisconnected` on teardown, including failed joins. One Stage per login. Voice sessions do not automatically resume.
+
+The bot stays muted and deafened. No audio is sent, recorded or decoded. Regular voice calls require [Discord DAVE](https://support.discord.com/hc/en-us/articles/38749827197591-A-V-E2EE-Enforcement-for-Non-Stage-Voice-Calls), which this release does not implement. Stage packet tests and a Windows loopback UDP check passed. A live Stage join has not been verified.
+
 ## Gateway caches
 
 Use `client.on_cached(.InteractionCreate, command)` with a handler that accepts a second parameter, `cache: discord.Cache`. Existing `client.on` listeners work unchanged. Lookups return optional records populated before listener dispatch.
@@ -135,7 +195,7 @@ The client handles guild snapshots, channel and thread changes, member chunks, u
 ## Recovery and rate limits
 
 - The client saves the session ID, resume URL and sequence in memory. Recoverable closes, missed acknowledgements and network errors trigger up to eight reconnect attempts with exponential backoff and jitter. READY or RESUMED resets the counter. An expired session starts fresh. Invalid credentials and fatal intent or configuration errors stop login.
-- One login tracks a global cooldown plus separate cooldowns for channel messages and interaction callbacks. Bot-authenticated sends are spaced at least 21 ms apart. The client reads rate-limit reset headers and retries HTTP 429 up to twice when Discord supplies a delay that fits the 2.5-second request budget.
+- One login tracks a global cooldown plus separate cooldowns for bot REST requests and interaction callbacks. Bot-authenticated sends are spaced at least 21 ms apart. The client reads rate-limit reset headers and retries HTTP 429 up to twice when Discord supplies a delay that fits the 2.5-second request budget.
 - Long waits fail the current action and preserve its cooldown. Requests run synchronously. There is no durable queue, per-channel bucket isolation, cross-process coordination, or sharding. Keep handlers short.
 
 The [Blood toolchain and TLS library](https://github.com/anomalyco/blood/blob/dev/.github/SECURITY.md) are pre-alpha and unaudited. Use a dedicated test bot. Live Gateway Hello verified on Windows. Authenticated operations tested with fixtures and HTTP stubs only.

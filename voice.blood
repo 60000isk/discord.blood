@@ -1,0 +1,68 @@
+namespace discord
+
+// Only one pending or connected Stage per login. Never put voice tokens in the public cache.
+struct Voice {
+    user: str = "",
+    guild: str = "",
+    channel: str = "",
+    session: str = "",
+    endpoint: str = "",
+    secret: str = "",
+    expires: u64 = 0,
+    changed: bool = false,
+}
+
+fn stage_request(guild: str, channel: Option<str>) -> str fails { Error } {
+    let _ = checked(guild)?
+    if channel is .Some(id) { let _ = checked(id)? }
+    let target = std.json.encode(channel)
+    "{\"op\":4,\"d\":{\"guild_id\":\"$guild\",\"channel_id\":$target,\"self_mute\":true,\"self_deaf\":true}}"
+}
+
+fn stage_channel(data: std.json.Value, guild: str, channel: str) -> bool {
+    let kind = data.get("type") ?? return false
+    kind.as_u64() == .Some(13) && string_field(data, "guild_id") == guild && string_field(data, "id") == channel
+}
+
+fn voice_update(mut v: Voice, kind: str, data: std.json.Value) {
+    if v.guild.is_empty() || string_field(data, "guild_id") != v.guild { return }
+    if kind == "VOICE_STATE_UPDATE" {
+        if string_field(data, "user_id") != v.user { return }
+        if string_field(data, "channel_id") != v.channel {
+            v.changed = true
+            return
+        }
+        let session = string_field(data, "session_id")
+        if !v.session.is_empty() && session != v.session { v.changed = true }
+        v.session = session
+    } else if kind == "VOICE_SERVER_UPDATE" {
+        if !v.endpoint.is_empty() { v.changed = true }
+        v.endpoint = string_field(data, "endpoint")
+        v.secret = string_field(data, "token")
+    }
+}
+
+fn voice_ready(v: Voice) -> bool {
+    !v.changed && !v.session.is_empty() && !v.secret.is_empty() && !v.endpoint.is_empty() && !v.user.is_empty()
+}
+
+fn voice_host(endpoint: str) -> str fails { Error } {
+    let host = endpoint.clone()
+    if endpoint.ends_with(":443") {
+        let parts = endpoint.split(":")
+        host = parts[0].clone()
+    }
+    if !host.ends_with(".discord.media") && !host.ends_with(".discord.gg") { fail Error.Config }
+    for b in std.bytes.of_str(host) {
+        if !(b >= 97 && b <= 122) && !(b >= 48 && b <= 57) && b != 45 && b != 46 { fail Error.Config }
+    }
+    "wss://$host/?v=8"
+}
+
+fn voice_identify(v: Voice) -> str {
+    let session = std.json.encode(v.session)
+    let key = std.json.encode(v.secret)
+    let guild = std.json.encode(v.guild)
+    let user = std.json.encode(v.user)
+    "{\"op\":0,\"d\":{\"server_id\":$guild,\"user_id\":$user,\"session_id\":$session,\"token\":$key,\"max_dave_protocol_version\":0}}"
+}
