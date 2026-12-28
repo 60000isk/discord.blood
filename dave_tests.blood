@@ -1,0 +1,91 @@
+namespace discord
+
+// Deterministic packet fixtures. Real Davey interoperability is tested in voice/native.
+layer TestDave: Dave {
+    fn open(user: u64, channel: u64) -> u64 { 1 }
+    fn close(handle: u64) {}
+    fn step(handle: u64, op: u32, input: [u8]) -> Vec<u8> fails { Error } {
+        if op == 26 || op == 24 { return [42, 43] }
+        if op == 27 { return [51] }
+        if op == 29 || op == 30 {
+            if input[0] == 0 { fail Error.Gateway }
+            return [1]
+        }
+        if op == 21 { return [0] }
+        if op == 22 { return [1] }
+        []
+    }
+}
+
+test "ordinary voice and Stage joins stay separate" {
+    let c = Client.new(1)
+    c.join_voice(VoiceTarget { guild: "123", channel: "456" })?
+    assert c.intents == 129
+    let ready = Event { kind: .Ready, data: std.json.Value.parse("{}")? }
+    assert c.emit(ready)[0] is .JoinVoice { .. }
+    let v = Voice { guild: "123", channel: "456", encrypted: true }
+    let packet = std.json.Value.parse(voice_identify(v))?
+    assert packet.get("d")?.get("max_dave_protocol_version")?.as_u64() == .Some(1)
+    c.join_stage(StageTarget { guild: "123", channel: "789" })?
+    assert c.emit(ready).len() == 1
+    assert c.emit(ready)[0] is .JoinStage { .. }
+}
+
+test "voice rejects missing or unencrypted session descriptions" {
+    provide { std.sys.Clock.Test } {
+        let clock = VoiceClock { encrypted: true, selected: true, interval: 10 }
+        for version in ["", ",\"dave_protocol_version\":0"] {
+            let desc = "{\"op\":4,\"d\":{\"mode\":\"aead_xchacha20_poly1305_rtpsize\"$version}}"
+            let rejected = try {
+                let _ = stage_frame(mut clock, desc)?
+                false
+            } catch { Error.Gateway => true, _ => ? }
+            assert rejected && !clock.connected
+        }
+        let _ = stage_frame(mut clock, "{\"op\":4,\"d\":{\"mode\":\"aead_xchacha20_poly1305_rtpsize\",\"dave_protocol_version\":1}}")?
+        assert clock.connected && !clock.active
+    }
+}
+
+test "DAVE encodes key packages, proposals and welcome transitions" {
+    provide { TestDave } {
+        let clock = VoiceClock { encrypted: true }
+        let init = dave_text(mut clock, 1, std.json.Value.parse("{\"op\":4}")?)?
+        assert init.binary == [26, 42, 43]
+        let _ = dave_text(mut clock, 1, std.json.Value.parse("{\"op\":11,\"d\":{\"user_ids\":[\"15\"]}}")?)?
+        let proposal = dave_binary(mut clock, 1, [0, 1, 27, 0, 4])?
+        assert proposal.binary == [28, 51]
+        let welcome = dave_binary(mut clock, 1, [1, 2, 30, 0, 7, 1])?
+        assert clock.sequence == 258
+        assert welcome.text == "{\"op\":23,\"d\":{\"transition_id\":7}}"
+        assert clock.pending == 7 && !clock.active
+        let _ = dave_text(mut clock, 1, std.json.Value.parse("{\"op\":22,\"d\":{\"transition_id\":7}}")?)?
+        assert clock.active && clock.pending == 0
+    }
+}
+
+test "a rejected commit reports the transition and sends a replacement key package" {
+    provide { TestDave } {
+        let clock = VoiceClock { encrypted: true, active: true }
+        let out = dave_binary(mut clock, 1, [0, 1, 29, 0, 9, 0])?
+        assert out.text == "{\"op\":31,\"d\":{\"transition_id\":9}}"
+        assert out.binary == [26, 42, 43]
+        assert !clock.active
+    }
+}
+
+test "unknown transition and short binary frames fail closed" {
+    provide { TestDave } {
+        let clock = VoiceClock { encrypted: true }
+        let invalid = try {
+            let _ = dave_text(mut clock, 1, std.json.Value.parse("{\"op\":22,\"d\":{\"transition_id\":8}}")?)?
+            false
+        } catch { Error.Gateway => true, _ => ? }
+        assert invalid
+        let short = try {
+            let _ = dave_binary(mut clock, 1, [0, 1])?
+            false
+        } catch { Error.Gateway => true, _ => ? }
+        assert short
+    }
+}

@@ -2,6 +2,7 @@ namespace discord
 
 // Only one pending or connected Stage per login. Never put voice tokens in the public cache.
 struct Voice {
+    encrypted: bool = false,
     user: str = "",
     guild: str = "",
     channel: str = "",
@@ -20,8 +21,12 @@ fn stage_request(guild: str, channel: Option<str>) -> str fails { Error } {
 }
 
 fn stage_channel(data: std.json.Value, guild: str, channel: str) -> bool {
+    channel_matches(data, guild, channel, 13)
+}
+
+fn channel_matches(data: std.json.Value, guild: str, channel: str, expected: u64) -> bool {
     let kind = data.get("type") ?? return false
-    kind.as_u64() == .Some(13) && string_field(data, "guild_id") == guild && string_field(data, "id") == channel
+    kind.as_u64() == .Some(expected) && string_field(data, "guild_id") == guild && string_field(data, "id") == channel
 }
 
 fn voice_update(mut v: Voice, kind: str, data: std.json.Value) {
@@ -60,9 +65,10 @@ fn voice_host(endpoint: str) -> str fails { Error } {
 }
 
 fn voice_identify(v: Voice) -> str {
+    let version: u64 = if v.encrypted { 1 } else { 0 }
     let session = std.json.encode(v.session)
     let key = std.json.encode(v.secret)
     let guild = std.json.encode(v.guild)
     let user = std.json.encode(v.user)
-    "{\"op\":0,\"d\":{\"server_id\":$guild,\"user_id\":$user,\"session_id\":$session,\"token\":$key,\"max_dave_protocol_version\":0}}"
+    "{\"op\":0,\"d\":{\"server_id\":$guild,\"user_id\":$user,\"session_id\":$session,\"token\":$key,\"max_dave_protocol_version\":$version}}"
 }

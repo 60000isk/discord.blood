@@ -1,0 +1,35 @@
+namespace voice
+
+fn status(event: discord.Event) -> discord.Action {
+    match event.kind {
+        .VoiceConnected => .Log("Voice transport connected (muted and deafened)"),
+        .DaveReady => .Log("Davey confirmed an active encryption key"),
+        .VoiceDisconnected => .Log("Voice disconnected"),
+        _ => .Ignore,
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    fails { discord.Error, std.sys.IoError } {
+    if (std.sys.Env.arg(0) ?? "") == "check" {
+        provide { Native, Davey } {
+            let id = discord.Dave.open(100, 200)?
+            defer discord.Dave.close(id)
+            let bytes = discord.Dave.step(id, 26, [])?
+            assert bytes.len() > 0
+            let fresh = discord.Dave.step(id, 24, [])?
+            assert fresh.len() > 0 && bytes != fresh
+            std.sys.Stdio.write_out("Davey bridge OK: created and refreshed a key package\n")?
+        }
+        return
+    }
+    let guild = std.sys.Env.var_non_empty("DISCORD_GUILD_ID") ?? fail discord.Error.Config
+    let channel = std.sys.Env.var_non_empty("DISCORD_VOICE_ID") ?? fail discord.Error.Config
+    let token = std.sys.Env.var_non_empty("DISCORD_BOT_TOKEN") ?? fail discord.Error.Config
+    let client = discord.Client.new(1)
+    client.join_voice(discord.VoiceTarget { guild, channel })?
+    client.on(.VoiceConnected, status)
+    client.on(.DaveReady, status)
+    client.on(.VoiceDisconnected, status)
+    provide { Native } { login(client, token)? }
+}

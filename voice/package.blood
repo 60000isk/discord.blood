@@ -1,0 +1,11 @@
+Package {
+    name: "voice"
+    version: "1.0.0-alpha.6"
+    deps: [Dep { name: "discord", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+    ffi: Ffi {
+        symbols: ["db_open", "db_close", "db_step"]
+        linux: Link { libs: ["discord_blood_dave"], lib_dirs: ["lib"] }
+        macos: Link { libs: ["discord_blood_dave"], lib_dirs: ["lib"] }
+        windows: Link { libs: ["discord_blood_dave"], lib_dirs: ["lib"] }
+    }
+}

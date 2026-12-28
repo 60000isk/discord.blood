@@ -1,0 +1,131 @@
+namespace discord
+
+pub service Dave {
+    fn open(user: u64, channel: u64) -> u64 fails { Error };
+    fn step(handle: u64, op: u32, input: [u8]) -> Vec<u8> fails { Error };
+    fn close(handle: u64);
+}
+
+layer NoDave: Dave {
+    fn open(user: u64, channel: u64) -> u64 fails { Error } { fail Error.Config }
+    fn step(handle: u64, op: u32, input: [u8]) -> Vec<u8> fails { Error } { fail Error.Config }
+    fn close(handle: u64) {}
+}
+
+
+struct DaveOutput { text: str = "", binary: Vec<u8> = [] }
+
+fn dave_packet(op: u8, body: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(op)
+    buf.push_bytes(body)
+    buf.into_vec()
+}
+
+fn dave_peer(handle: u64, id: str, op: u32) needs { Dave } fails { Error } {
+    let user = std.num.parse_u64(id) ?? fail Error.Gateway
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_be(user)
+    let _ = Dave.step(handle, op, bytes.view_of())?
+}
+
+fn transition_step(handle: u64, code: u32, id: u64) -> bool needs { Dave } fails { Error } {
+    if id > 65535 { fail Error.Gateway }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u16_be(id.to_u16())
+    let result = Dave.step(handle, code, bytes.view_of())?
+    result.len() == 1 && result[0] == 1
+}
+
+fn dave_ready(mut clock: VoiceClock, handle: u64, transition: u64) -> DaveOutput needs { Dave } fails { Error } {
+    let ready = transition_step(handle, 21, transition)?
+    if transition == 0 {
+        clock.pending = 0
+        clock.active = ready
+        return DaveOutput {}
+    }
+    clock.pending = transition
+    DaveOutput { text: "{\"op\":23,\"d\":{\"transition_id\":$transition}}" }
+}
+
+fn dave_text(mut clock: VoiceClock, handle: u64, packet: std.json.Value)
+    -> DaveOutput needs { Dave } fails { Error } {
+    let code = packet.get("op") ?? fail Error.Gateway
+    let op = code.as_u64() ?? fail Error.Gateway
+    if op == 4 {
+        let key = Dave.step(handle, 26, [])?
+        return DaveOutput { binary: dave_packet(26, key.view_of()) }
+    }
+    if op != 11 && op != 13 && op != 21 && op != 22 && op != 24 { return DaveOutput {} }
+    let data = packet.get("d") ?? fail Error.Gateway
+    if op == 11 {
+        let users = data.get("user_ids") ?? fail Error.Gateway
+        let i: u64 = 0
+        while i < users.len() {
+            let id = users.at(i) ?? fail Error.Gateway
+            dave_peer(handle, id.as_str() ?? fail Error.Gateway, 11)?
+            i += 1
+        }
+    } else if op == 13 {
+        dave_peer(handle, string_field(data, "user_id"), 13)?
+    } else if op == 24 {
+        let version = data.get("protocol_version") ?? fail Error.Gateway
+        if version.as_u64() != .Some(1) { fail Error.Gateway }
+        let epoch = data.get("epoch") ?? fail Error.Gateway
+        if epoch.as_u64() == .Some(1) {
+            clock.pending = 0
+            clock.active = false
+            let key = Dave.step(handle, 24, [])?
+            return DaveOutput { binary: dave_packet(26, key.view_of()) }
+        }
+    } else {
+        let id = data.get("transition_id") ?? fail Error.Gateway
+        let transition = id.as_u64() ?? fail Error.Gateway
+        if op == 21 {
+            let version = data.get("protocol_version") ?? fail Error.Gateway
+            if version.as_u64() != .Some(1) { fail Error.Gateway }
+            return dave_ready(mut clock, handle, transition)?
+        }
+        if transition == 0 || clock.pending != transition { fail Error.Gateway }
+        clock.pending = 0
+        clock.active = transition_step(handle, 22, transition)?
+    }
+    DaveOutput {}
+}
+
+fn dave_binary(mut clock: VoiceClock, handle: u64, bytes: [u8])
+    -> DaveOutput needs { Dave } fails { Error } {
+    if bytes.len() < 3 { fail Error.Gateway }
+    clock.sequence = bytes[0].to_i64() * 256 + bytes[1].to_i64()
+    let op = bytes[2].to_u32()
+    if op == 25 || op == 27 {
+        let result = Dave.step(handle, op, bytes[3..bytes.len()])?
+        if op == 27 && !result.is_empty() {
+            return DaveOutput { binary: dave_packet(28, result.view_of()) }
+        }
+    } else if op == 29 || op == 30 {
+        if bytes.len() < 6 { fail Error.Gateway }
+        let id = bytes[3].to_u64() * 256 + bytes[4].to_u64()
+        let result = try { Dave.step(handle, op, bytes[5..bytes.len()])? } catch {
+            Error.Gateway => {
+                clock.pending = 0
+                clock.active = false
+                let fresh = Dave.step(handle, 24, [])?
+                return DaveOutput {
+                    text: "{\"op\":31,\"d\":{\"transition_id\":$id}}",
+                    binary: dave_packet(26, fresh.view_of()),
+                }
+            },
+            _ => ?,
+        }
+        if result.len() == 1 && result[0] == 1 { return dave_ready(mut clock, handle, id)? }
+    }
+    DaveOutput {}
+}
+
+fn send_dave(mut socket: http.WsConn, output: DaveOutput)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let end = std.sys.Clock.now() + 3000000000
+    if !output.text.is_empty() { socket.send_text(output.text, end) ?? fail Error.Transport }
+    if !output.binary.is_empty() { socket.send_binary(output.binary.view_of(), end) ?? fail Error.Transport }
+}

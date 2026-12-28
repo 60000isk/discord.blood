@@ -1,0 +1,35 @@
+namespace voice
+
+pub extern service Native {
+    fn open(user: u64, channel: u64) -> u64 = "db_open";
+    fn close(handle: u64) = "db_close";
+    fn step(handle: u64, op: u32, input: [u8], mut output: [u8]) -> i64 = "db_step";
+}
+
+pub layer Davey: discord.Dave needs { Native } {
+    fn open(user: u64, channel: u64) -> u64 fails { discord.Error } {
+        let id = Native.open(user, channel)
+        if id == 0 { fail discord.Error.Config }
+        id
+    }
+
+    fn close(handle: u64) { Native.close(handle) }
+
+    fn step(handle: u64, op: u32, input: [u8]) -> Vec<u8> fails { discord.Error } {
+        let cap: u64 = if op == 27 { 4194304 } else { 65536 }
+        let output = std.bytes.Bytes.zeroed(cap)
+        let written = Native.step(handle, op, input, mut output.slice_mut(0, cap))
+        if written < 0 || written.to_u64() > cap { fail discord.Error.Gateway }
+        output.truncate(written.to_u64())
+        output.into_vec()
+    }
+}
+
+
+pub fn login(client: discord.Client, token: str)
+    needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    fails { discord.Error } {
+    provide { Davey } {
+        client.login_with_dave(token)?
+    }
+}

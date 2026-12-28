@@ -3,6 +3,7 @@ namespace discord
 struct Session {
     id: str = "",
     endpoint: str = "wss://gateway.discord.gg",
+    dave_enabled: bool = false,
     voice: Voice = Voice {},
     cache: Cache = Cache {},
     limits: Limits = Limits {},
@@ -168,8 +169,20 @@ fn recover(mut state: Session, error: Error, jitter: u64) -> u64 fails { Error }
 pub fn Client.login(c: Client, token: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
     fails { Error } {
-    if token.is_empty() { fail Error.Config }
-    let state = Session {}
+    provide { NoDave } { login_loop(c, token, false)? }
+}
+
+pub fn Client.login_with_dave(c: Client, token: str)
+    needs { Dave, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    fails { Error } {
+    login_loop(c, token, true)?
+}
+
+fn login_loop(c: Client, token: str, enabled: bool)
+    needs { Dave, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    fails { Error } {
+    if token.is_empty() || (!enabled && c.voice is .Some(_)) { fail Error.Config }
+    let state = Session { dave_enabled: enabled }
     loop {
         let bytes = std.sys.Random.bytes(2) ?? fail Error.Transport
         let cause = try {
@@ -190,7 +203,7 @@ pub fn Client.login(c: Client, token: str)
 }
 
 fn connect(c: Client, token: str, mut state: Session, jitter: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    needs { Dave, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
     fails { Error } {
     let base = state.endpoint
     provide { http.DnsLookup } {
@@ -207,9 +220,9 @@ fn connect(c: Client, token: str, mut state: Session, jitter: u64)
                         Error.Closed(code) => fail Error.Closed(code),
                         Error.Reconnect => fail Error.Reconnect,
                         Error.MissedAck => fail Error.MissedAck,
-                        Error.Transport => { std.sys.Stdio.write_out("Stage transport disconnected.\n") ?? () },
-                        Error.Gateway => { std.sys.Stdio.write_out("Unexpected Stage handshake.\n") ?? () },
-                        Error.Config => { std.sys.Stdio.write_out("Invalid Stage endpoint.\n") ?? () },
+                        Error.Transport => { std.sys.Stdio.write_out("Voice transport disconnected.\n") ?? () },
+                        Error.Gateway => { std.sys.Stdio.write_out("Unexpected voice handshake.\n") ?? () },
+                        Error.Config => { std.sys.Stdio.write_out("Invalid voice endpoint.\n") ?? () },
                         _ => ?,
                     }
                     disconnect_stage(mut conn, mut state, c, token)?
@@ -234,23 +247,18 @@ fn pump(mut conn: http.WsConn, mut state: Session, c: Client, token: str, jitter
                 for action in actions {
                     match action {
                         .JoinStage { guild, channel } => {
-                            if !state.voice.guild.is_empty() || (c.intents & 128) == 0 || state.voice.user.is_empty() {
-                                fail Error.Config
-                            }
-                            let info = execute_operation(mut state.limits, token, .Channel(channel.clone()))?
-                            if !stage_channel(info, guild, channel) { fail Error.Config }
-                            let payload = stage_request(guild, .Some(channel.clone()))?
-                            conn.send_text(payload, std.sys.Clock.now() + 5000000000) ?? fail Error.Reconnect
-                            state.voice.guild = guild.clone()
-                            state.voice.channel = channel.clone()
-                            state.voice.expires = std.sys.Clock.now() + 15000000000
+                            request_join(mut conn, mut state, c, token, StageTarget { guild: guild.clone(), channel: channel.clone() }, false)?
                         },
+                        .JoinVoice { guild, channel } => {
+                            request_join(mut conn, mut state, c, token, StageTarget { guild: guild.clone(), channel: channel.clone() }, true)?
+                        },
+                        .LeaveVoice => { if state.voice.encrypted { state.voice.changed = true } },
                         .LeaveStage => { if !state.voice.guild.is_empty() { state.voice.changed = true } },
                         _ => (),
                     }
                 }
             } catch {
-                Error.Config => { std.sys.Stdio.write_out("Invalid Discord operation, Stage target or intent.\n") ?? () },
+                Error.Config => { std.sys.Stdio.write_out("Invalid Discord operation, voice target or intent.\n") ?? () },
                 Error.BadReply => { std.sys.Stdio.write_out("Invalid Discord reply payload\n") ?? () },
                 Error.Status(status) => { std.sys.Stdio.write_out("Discord REST returned HTTP $status\n") ?? () },
                 Error.Transport => { std.sys.Stdio.write_out("Discord REST transport error\n") ?? () },
@@ -258,4 +266,20 @@ fn pump(mut conn: http.WsConn, mut state: Session, c: Client, token: str, jitter
             }
         },
     }
+}
+
+
+fn request_join(mut conn: http.WsConn, mut state: Session, c: Client, token: str, target: StageTarget, encrypted: bool)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if !state.voice.guild.is_empty() || (c.intents & 128) == 0 || state.voice.user.is_empty() ||
+        (encrypted && !state.dave_enabled) { fail Error.Config }
+    let info = execute_operation(mut state.limits, token, .Channel(target.channel.clone()))?
+    let expected: u64 = if encrypted { 2 } else { 13 }
+    if !channel_matches(info, target.guild, target.channel, expected) { fail Error.Config }
+    let payload = stage_request(target.guild, .Some(target.channel.clone()))?
+    conn.send_text(payload, std.sys.Clock.now() + 5000000000) ?? fail Error.Reconnect
+    state.voice.guild = target.guild.clone()
+    state.voice.channel = target.channel.clone()
+    state.voice.encrypted = encrypted
+    state.voice.expires = std.sys.Clock.now() + 15000000000
 }

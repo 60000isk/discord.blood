@@ -10,3 +10,4 @@
 .env
 .env.*
 /bot
+/voice_bot

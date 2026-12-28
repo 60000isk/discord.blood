@@ -2,6 +2,9 @@ namespace discord
 
 @derive(Copy)
 struct VoiceClock {
+    pending: u64 = 0,
+    active: bool = false,
+    encrypted: bool = false,
     next: u64 = 0,
     interval: u64 = 0,
     sequence: i64 = -1,
@@ -23,7 +26,8 @@ fn disconnect_stage(mut conn: http.WsConn, mut state: Session, c: Client, token:
     let payload = stage_request(state.voice.guild, .None)?
     conn.send_text(payload, std.sys.Clock.now() + 3000000000) ?? fail Error.Transport
     let limits = state.limits
-    notify_stage(state, c, token, .StageDisconnected, mut limits) ?? ()
+    let kind: EventType = if state.voice.encrypted { .VoiceDisconnected } else { .StageDisconnected }
+    notify_stage(state, c, token, kind, mut limits) ?? ()
     state.limits = limits
     state.voice = Voice { user: state.voice.user.clone() }
 }
@@ -64,18 +68,25 @@ fn stage_frame(mut clock: VoiceClock, text: str)
         if !clock.selected || clock.interval == 0 || string_field(desc, "mode") != "aead_xchacha20_poly1305_rtpsize" {
             fail Error.Gateway
         }
+        let expected: u64 = if clock.encrypted { 1 } else { 0 }
         if desc.get_view("dave_protocol_version") is .Some(version) {
-            if version.as_u64() != .Some(0) { fail Error.Gateway }
-        }
+            if version.as_u64() != .Some(expected) { fail Error.Gateway }
+        } else if clock.encrypted { fail Error.Gateway }
         clock.connected = true
     }
     .None
 }
 
-// A muted, self-deafened Stage participant. No audio packets are encoded or decoded.
+// A muted, self-deafened voice participant. No audio packets are encoded or decoded.
 fn listen_stage(mut conn: http.WsConn, mut state: Session, c: Client, token: str, jitter: u64)
-    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
+    needs { Dave, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
     fails { Error } {
+    let handle = if state.voice.encrypted {
+        let user = std.num.parse_u64(state.voice.user) ?? fail Error.Config
+        let channel = std.num.parse_u64(state.voice.channel) ?? fail Error.Config
+        Dave.open(user, channel)?
+    } else { 0u64 }
+    defer Dave.close(handle)
     let url = voice_host(state.voice.endpoint)?
     let socket = http.WsConn.connect(url, [], .None, http.WsDialConfig { connect_timeout_ms: 4000 }) ?? fail Error.Transport
     defer socket.abort()
@@ -84,7 +95,7 @@ fn listen_stage(mut conn: http.WsConn, mut state: Session, c: Client, token: str
     let identify = voice_identify(state.voice)
     socket.send_text(identify, std.sys.Clock.now() + 3000000000) ?? fail Error.Transport
     state.voice.secret = ""
-    let clock = VoiceClock {}
+    let clock = VoiceClock { encrypted: state.voice.encrypted }
     let end = std.sys.Clock.now() + 12000000000
     while !state.voice.changed {
         let now = std.sys.Clock.now()
@@ -98,7 +109,14 @@ fn listen_stage(mut conn: http.WsConn, mut state: Session, c: Client, token: str
             _ => fail Error.Transport,
         }
         if item is .Some(event) {
+            let was_active = clock.active
             match event {
+                .Message(.Binary(bytes)) => {
+                    if clock.encrypted {
+                        let output = dave_binary(mut clock, handle, bytes.view_of())?
+                        send_dave(mut socket, output)?
+                    }
+                },
                 .Message(.Text(text)) => {
                     let before = clock.connected
                     if stage_frame(mut clock, text)? is .Some(ready) {
@@ -106,14 +124,25 @@ fn listen_stage(mut conn: http.WsConn, mut state: Session, c: Client, token: str
                         clock.selected = true
                         socket.send_text(out, std.sys.Clock.now() + 3000000000) ?? fail Error.Transport
                     }
+                    if clock.encrypted {
+                        let packet = std.json.Value.parse(text) ?? fail Error.Gateway
+                        let output = dave_text(mut clock, handle, packet)?
+                        send_dave(mut socket, output)?
+                    }
                     if !before && clock.connected {
                         let limits = state.limits
-                        notify_stage(state, c, token, .StageConnected, mut limits) ?? ()
+                        let kind: EventType = if clock.encrypted { .VoiceConnected } else { .StageConnected }
+                        notify_stage(state, c, token, kind, mut limits) ?? ()
                         state.limits = limits
                     }
                 },
                 .Closed(_) => fail Error.Transport,
                 _ => (),
+            }
+            if !was_active && clock.active {
+                let limits = state.limits
+                notify_stage(state, c, token, .DaveReady, mut limits) ?? ()
+                state.limits = limits
             }
         }
         pump(mut conn, mut state, c, token, jitter, true)?
