@@ -5,8 +5,16 @@ fn ready(event: discord.Event) -> discord.Action {
 }
 
 fn command(event: discord.Event) -> discord.Action {
+    if event.custom_id() == "ping:again" {
+        return .Reply(discord.Reply { content: "Pong again!", ephemeral: true })
+    }
     if event.command_name() == "ping" {
-        return .Reply(discord.Reply { content: "Pong!" })
+        let note = "Gateway connected"
+        if event.option("note") is .Some(value) { note = value.as_str() ?? "Gateway connected" }
+        let embed = discord.Embed { title: "Pong!", description: note }
+        embed.add_field(discord.Field { name: "Runtime", value: "Blood" })
+        let button = discord.Button { custom_id: "ping:again", label: "Ping again" }
+        return .Reply(discord.Reply { embeds: [embed], buttons: [button] })
     }
     .Ignore
 }
@@ -26,8 +34,10 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std
     if (std.sys.Env.arg(1) ?? "") == "register" {
         let app = std.sys.Env.var_non_empty("DISCORD_APP_ID") ?? fail discord.Error.Config
         let guild = std.sys.Env.var_non_empty("DISCORD_GUILD_ID") ?? fail discord.Error.Config
+        let builder = discord.CommandBuilder.new("ping", "Check the bot")
+        builder.add(.Text, "note", "Optional text for the embed", false)?
         discord.register(token, discord.Registration {
-            app, guild, definition: discord.slash_command("ping", "Check the bot")
+            app, guild, definition: builder.build()?
         })?
         std.sys.Stdio.write_out("Registered /ping\n")?
         return
@@ -36,6 +46,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std
     let intents: u64 = if messages { 33281 } else { 1 }
     let client = discord.Client.new(intents)
     client.on(.Ready, ready)
+    client.on(.Resumed, ready)
     client.on(.InteractionCreate, command)
     if messages { client.on(.MessageCreate, message) }
     client.login(token)?

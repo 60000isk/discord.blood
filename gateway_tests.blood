@@ -46,9 +46,10 @@ test "ordered listeners and single interaction callback without bot authorizatio
         let actions = c.emit(event)
         assert actions.len() == 3
         assert actions[0] is .Log("ping")
-        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let limits = Limits {}
+        provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
             http.ClientStubCtrl.on_post("/api/v10/interactions/123/abc/callback", 204, "")
-            run_actions(c, event, "secret")?
+            run_actions(mut limits, c, event, "secret")?
             let requests = http.ClientStubCtrl.requests()
             assert requests.len() == 1
             assert !requests[0].headers.contains("Authorization")
@@ -63,15 +64,16 @@ test "message sends to original channel and skips bot authors" {
     let bot = "{\"op\":0,\"s\":2,\"t\":\"MESSAGE_CREATE\",\"d\":{\"author\":{\"bot\":true}}}"
     assert receive(mut state, bot, "", 1, 0, 0)? is .Skip
     let data = std.json.Value.parse("{\"channel_id\":\"99\",\"content\":\"hello\"}")?
-    provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    let limits = Limits {}
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_post("/api/v10/channels/99/messages", 200, "{}")
-        run_actions(c, Event { kind: .MessageCreate, data }, "fake")?
+        run_actions(mut limits, c, Event { kind: .MessageCreate, data }, "fake")?
         let requests = http.ClientStubCtrl.requests()
         assert requests[0].headers.get("Authorization") == .Some("Bot fake")
     }
 }
 
-test "reconnect requests end session" {
+test "reconnect requests interrupt the current connection" {
     let state = Session {}
     for packet in ["{\"op\":7}", "{\"op\":9,\"d\":false}"] {
         let reconnect = try { let _ = receive(mut state, packet, "", 1, 0, 0)?
@@ -93,10 +95,11 @@ test "ready listener dispatches login event" {
 }
 
 test "REST failure reports status" {
-    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+    let limits = Limits {}
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_post("/api/v10/channels/99/messages", 429, "{}")
         let code = try {
-            post("channels/99/messages", "{}", "fake")?
+            post(mut limits, "channels/99/messages", "{}", "fake")?
             0u16
         } catch { Error.Status(status) => status, _ => ? }
         assert code == 429

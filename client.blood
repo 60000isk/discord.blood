@@ -1,7 +1,7 @@
 namespace discord
 
 @derive(Copy, std.Eq)
-pub enum EventType { Ready, MessageCreate, InteractionCreate }
+pub enum EventType { Ready, Resumed, MessageCreate, InteractionCreate }
 
 pub struct Event {
     kind: EventType,

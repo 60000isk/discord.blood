@@ -1,0 +1,145 @@
+namespace discord
+
+@derive(std.Json)
+pub struct Field { name: str, value: str, inline: bool = false }
+
+@derive(std.Json)
+pub struct Embed {
+    title: str,
+    description: str = "",
+    color: u64 = 0x5865F2,
+    fields: Vec<Field> = [],
+}
+
+pub fn Embed.add_field(mut e: Embed, item: Field) {
+    e.fields.push(item.clone())
+}
+
+@derive(std.Json)
+pub struct Button {
+    @std.Json(rename: "type")
+    kind: u64 = 2,
+    custom_id: str,
+    label: str,
+    style: u64 = 1,
+    disabled: bool = false,
+}
+
+fn rich_fields(reply: Reply) -> str {
+    let embeds = if reply.embeds.is_empty() { "" } else {
+        let json = std.json.encode(reply.embeds)
+        ",\"embeds\":$json"
+    }
+    if reply.buttons.is_empty() { return embeds }
+    let buttons = std.json.encode(reply.buttons)
+    "$embeds,\"components\":[{\"type\":1,\"components\":$buttons}]"
+}
+
+pub fn Event.custom_id(e: Event) -> str {
+    if e.data.get_view("data") is .Some(data) {
+        if data.get_view("custom_id") is .Some(id) { return id.as_str() ?? "" }
+    }
+    ""
+}
+
+pub fn Event.option(e: Event, name: str) -> Option<std.json.Value> {
+    if e.data.get_view("data") is .Some(data) {
+        if data.get_view("options") is .Some(options) {
+            let i: u64 = 0
+            while i < options.len() {
+                if options.at_view(i) is .Some(item) {
+                    if item.get_view("name") is .Some(key) {
+                        if key.as_str() == .Some(name.clone()) {
+                            if item.get_view("value") is .Some(value) { return .Some(value.to_owned()) }
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+pub enum OptionType { Text, Integer, Boolean, User, Channel, Role }
+
+@derive(std.Json)
+struct Argument {
+    @std.Json(rename: "type")
+    kind: u64,
+    name: str,
+    description: str,
+    required: bool,
+}
+
+@derive(std.Json)
+pub struct CommandBuilder {
+    @std.Json(rename: "type")
+    kind: u64 = 1,
+    name: str,
+    description: str,
+    options: Vec<Argument> = [],
+}
+
+pub fn CommandBuilder.new(name: str, description: str) -> CommandBuilder {
+    CommandBuilder { name: name.clone(), description: description.clone() }
+}
+
+pub fn CommandBuilder.add(mut b: CommandBuilder, option: OptionType, name: str, description: str, required: bool)
+    fails { Error } {
+    if b.options.len() >= 25 || !valid_name(name) || description.is_empty() || description.len() > 100 {
+        fail Error.Config
+    }
+    for prior in b.options {
+        if prior.name == name || (required && !prior.required) { fail Error.Config }
+    }
+    let kind: u64 = match option {
+        .Text => 3, .Integer => 4, .Boolean => 5, .User => 6, .Channel => 7, .Role => 8,
+    }
+    b.options.push(Argument { kind, name: name.clone(), description: description.clone(), required })
+}
+
+fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 { return false }
+    for b in std.bytes.of_str(name) {
+        if !(b >= 97 && b <= 122) && !(b >= 48 && b <= 57) && b != 45 && b != 95 { return false }
+    }
+    true
+}
+
+pub fn CommandBuilder.build(b: CommandBuilder) -> str fails { Error } {
+    if !valid_name(b.name) || b.description.is_empty() || b.description.len() > 100 { fail Error.Config }
+    std.json.encode(b)
+}
+
+
+pub fn Reply.valid(r: Reply) -> bool {
+    if r.content.is_empty() && r.embeds.is_empty() && r.buttons.is_empty() { return false }
+    if r.content.len() > 2000 || r.buttons.len() > 5 || r.embeds.len() > 10 { return false }
+    let total: u64 = 0
+    for embed in r.embeds {
+        if embed.title.len() > 256 || embed.description.len() > 4096 || embed.color > 16777215 || embed.fields.len() > 25 {
+            return false
+        }
+        total += embed.title.len() + embed.description.len()
+        for item in embed.fields {
+            if item.name.is_empty() || item.name.len() > 256 || item.value.is_empty() || item.value.len() > 1024 {
+                return false
+            }
+            total += item.name.len() + item.value.len()
+        }
+    }
+    for button in r.buttons {
+        if button.kind != 2 || button.style < 1 || button.style > 4 || button.custom_id.is_empty() ||
+            button.custom_id.len() > 100 || button.label.is_empty() || button.label.len() > 80 {
+            return false
+        }
+        let matches: u64 = 0
+        for other in r.buttons {
+            if other.custom_id == button.custom_id { matches += 1 }
+        }
+        if matches > 1 { return false }
+    }
+    total <= 6000
+}

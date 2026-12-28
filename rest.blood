@@ -1,7 +1,7 @@
 namespace discord
 
 @derive(Copy)
-pub enum Error { Config, Transport, Status(u16), Gateway, Reconnect, MissedAck }
+pub enum Error { Config, BadReply, Transport, Status(u16), Closed(u16), Gateway, Reconnect, MissedAck }
 
 fn snowflake(id: str) -> bool {
     if id.is_empty() || id.len() > 20 { return false }
@@ -11,15 +11,43 @@ fn snowflake(id: str) -> bool {
     true
 }
 
-fn post(path: str, body: str, token: str) needs { http.Client } fails { Error } {
+fn post(mut limits: Limits, path: str, body: str, token: str)
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    let callback = token.is_empty()
+    let end = std.sys.Clock.now() + 2500000000
+    let retries: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        let next = deadline(limits, callback)
+        if next >= end || now >= end { fail Error.Status(429) }
+        if next > now {
+            std.sys.Clock.sleep(std.time.Duration { ns: (next - now).to_i64() })
+            continue
+        }
+        let remaining = (end - now) / 1000000
+        if remaining == 0 { fail Error.Status(429) }
+        // Pace bot-authenticated requests separately from interaction callbacks.
+        if !callback { limits.channel_until = now + 21000000 }
+        let response = request(path, body, token, remaining)?
+        let limited = observe(mut limits, response, callback, std.sys.Clock.now())
+        if response.status == 429 && limited && retries < 2 {
+            retries += 1
+            continue
+        }
+        if response.status < 200 || response.status >= 300 { fail Error.Status(response.status) }
+        return
+    }
+}
+
+fn request(path: str, body: str, token: str, remaining: u64) -> http.ClientResponse
+    needs { http.Client } fails { Error } {
     let url = "https://discord.com/api/v10/$path"
-    let req = http.ClientRequest.post(url).with_json_body(body).with_timeout(http.ClientTimeout { total_ms: 2500 })
-    let agent = req.with_header("User-Agent", "DiscordBot (https://github.com/loserxxxxx/discord.blood, 1.0.0-alpha.2)") ?? fail Error.Config
+    let req = http.ClientRequest.post(url).with_json_body(body).with_timeout(http.ClientTimeout { total_ms: remaining })
+    let agent = req.with_header("User-Agent", "DiscordBot (https://github.com/loserxxxxx/discord.blood, 1.0.0-alpha.3)") ?? fail Error.Config
     let request = if token.is_empty() { move agent } else {
         agent.with_header("Authorization", "Bot $token") ?? fail Error.Config
     }
-    let response = http.Client.execute(request) ?? fail Error.Transport
-    if response.status < 200 || response.status >= 300 { fail Error.Status(response.status) }
+    http.Client.execute(request) ?? fail Error.Transport
 }
 
 pub struct Registration { app: str, guild: str, definition: str }
@@ -31,13 +59,14 @@ pub fn register(token: str, target: Registration)
     if !snowflake(app) || !snowflake(guild) || token.is_empty() { fail Error.Config }
     provide { http.DnsLookup } {
         provide { http.ClientFetch(http.ClientFetchConfig.default()) } {
-            post("applications/$app/guilds/$guild/commands", target.definition, token)?
+            let limits = Limits {}
+            post(mut limits, "applications/$app/guilds/$guild/commands", target.definition, token)?
         }
     }
 }
 
-fn run_actions(c: Client, event: Event, token: str)
-    needs { http.Client, std.sys.Stdio } fails { Error } {
+fn run_actions(mut limits: Limits, c: Client, event: Event, token: str)
+    needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let answered = false
     for action in c.emit(event) {
         match action {
@@ -45,12 +74,13 @@ fn run_actions(c: Client, event: Event, token: str)
             .Log(line) => { std.sys.Stdio.write_out("$line\n") ?? () },
             .Reply(reply) => {
                 if event.kind == .InteractionCreate && !answered {
+                    if !reply.valid() { fail Error.BadReply }
                     let id = event.text("id")
                     let key = event.text("token")
                     if !snowflake(id) || key.is_empty() || key.contains("/") || key.contains("?") || key.contains("#") {
                         fail Error.Gateway
                     }
-                    post("interactions/$id/$key/callback", message(reply), "")?
+                    post(mut limits, "interactions/$id/$key/callback", message(reply), "")?
                     answered = true
                 }
             },
@@ -59,7 +89,7 @@ fn run_actions(c: Client, event: Event, token: str)
                     let channel = event.text("channel_id")
                     if !snowflake(channel) { fail Error.Gateway }
                     let text = std.json.encode(content)
-                    post("channels/$channel/messages", "{\"content\":$text,\"allowed_mentions\":{\"parse\":[]}}", token)?
+                    post(mut limits, "channels/$channel/messages", "{\"content\":$text,\"allowed_mentions\":{\"parse\":[]}}", token)?
                 }
             },
         }

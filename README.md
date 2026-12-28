@@ -1,11 +1,16 @@
 # discord.blood
 
-Build Discord bots in Blood. Alpha 2 connects to the Discord Gateway over TLS and sends replies over HTTPS. No Node.js, npm, public web server or tunnel is required.
+Build Discord bots in Blood. Alpha 3 adds session recovery, rich replies, slash command options and REST rate limiting. The client uses Blood’s native WebSocket and HTTPS libraries. No Node.js, npm, public web server or tunnel is required.
 
 ```blood
 fn command(event: discord.Event) -> discord.Action {
+    if event.custom_id() == "ping:again" {
+        return .Reply(discord.Reply { content: "Pong again!", ephemeral: true })
+    }
     if event.command_name() == "ping" {
-        return .Reply(discord.Reply { content: "Pong!" })
+        let embed = discord.Embed { title: "Pong!", description: "Connected" }
+        let button = discord.Button { custom_id: "ping:again", label: "Ping again" }
+        return .Reply(discord.Reply { embeds: [embed], buttons: [button] })
     }
     .Ignore
 }
@@ -16,6 +21,7 @@ Inside your entry point, register listeners and start a session.
 ```blood
 let client = discord.Client.new(1)
 client.on(.Ready, ready)
+client.on(.Resumed, ready)
 client.on(.InteractionCreate, command)
 client.login(token)?
 ```
@@ -40,7 +46,7 @@ For macOS or Linux, change the output to `bot` and use `./bot`. Tests use native
 1. Create an app in the [Developer Portal](https://discord.com/developers/applications). Install it in a test server with the `bot` and `applications.commands` scopes. For channel messages grant View Channel and Send Messages.
 2. Leave the Interactions Endpoint URL empty for Gateway interaction delivery. **Migrating from alpha 1?** Clearing an existing endpoint switches the app away from webhooks. Stop the old adapter and coordinate that switch before using this bot.
 3. Provide `DISCORD_BOT_TOKEN` via a secret manager or the environment. Use the raw token without the Bot prefix. Never commit it. Set `DISCORD_APP_ID` and `DISCORD_GUILD_ID` to the application and test server IDs for registration.
-4. Run `./bot.exe register` to create or update the guild's `/ping` command. Run `./bot.exe` to connect, then try `/ping`.
+4. Run `./bot.exe register` to create or update the guild's `/ping` command. Run `./bot.exe` to connect, then try `/ping note:hello` and click **Ping again** for a private reply. Re-register when upgrading from alpha 2 to add the note option.
 5. Optional: enable Message Content Intent in the Portal and set `DISCORD_MESSAGES=1` before launching to try `!ping`. This opts into Guilds, Guild Messages and Message Content (33281). Default intents are Guilds only (1).
 
 ## Add to another project
@@ -52,7 +58,7 @@ Package {
     name: "ping"
     entry: "ping.main"
     deps: [
-        Dep { name: "discord", source: .Git { url: "https://github.com/loserxxxxx/discord.blood.git", tag: "v1.0.0-alpha.2" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "discord", source: .Git { url: "https://github.com/loserxxxxx/discord.blood.git", tag: "v1.0.0-alpha.3" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     grants: [
         Grant { via: ["discord", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -63,6 +69,20 @@ Package {
 }
 ```
 
+## Commands and components
+
+```blood
+let builder = discord.CommandBuilder.new("ping", "Check the bot")
+builder.add(.Text, "note", "Optional text for the embed", false)?
+let definition = builder.build()?
+```
+
+Pass the resulting JSON to `discord.Registration.definition`. The builder accepts up to 25 unique top-level options of type `.Text`, `.Integer`, `.Boolean`, `.User`, `.Channel` or `.Role`. Add required options first. Names use lowercase ASCII letters, numbers, hyphens and underscores. `event.option("note")` returns an optional JSON value.
+
+Use `embed.add_field(discord.Field { name: "Status", value: "Online" })` for fields. Interaction replies support up to ten embeds and one row of five buttons. Button styles 1–4 map to primary, secondary, success and danger. Use unique custom IDs. A click arrives as `.InteractionCreate` with `event.custom_id()`. Check permissions in your handler before performing privileged actions.
+
+`reply.valid()` checks common payload limits before sending. Length checks count UTF-8 bytes conservatively. The low-level `discord.message` function only serializes. Channel `.Send` remains text-only.
+
 ## Events and actions
 
 Listeners are named Blood functions of type `fn(discord.Event) -> discord.Action`. Matching callbacks run in registration order. They can read the raw Gateway data through `event.data`. Treat interaction tokens and member information as private.
@@ -70,14 +90,17 @@ Listeners are named Blood functions of type `fn(discord.Event) -> discord.Action
 | Event | Useful fields | Action |
 | --- | --- | --- |
 | `.Ready` | `event.data` | `.Log("Connected")` |
+| `.Resumed` | Reconnected session | `.Log("Resumed")` |
 | `.InteractionCreate` | `event.command_name()` | `.Reply(discord.Reply { content: "Hi", ephemeral: true })` |
 | `.MessageCreate` | `event.text("content")` | `.Send("Hi")` |
 
 All listeners can return `.Ignore` or `.Log(text)`. Only the first interaction reply is sent. Message events from bots are filtered. Replies and sends disable automatic mentions. Text helpers return an empty string for missing fields.
 
-## Alpha limits
+## Recovery and rate limits
 
-One blocking session per login. The client identifies, schedules heartbeats, tracks sequence numbers and checks acknowledgements. A disconnect, invalid session or missed acknowledgement ends the session. Automatic resume, retries, rate-limit queues, sharding and deferred interaction responses are pending. REST actions run synchronously. Use small test servers and keep handlers short.
+- The client saves the session ID, resume URL and sequence in memory. Recoverable closes, missed acknowledgements and network errors trigger up to eight reconnect attempts with exponential backoff and jitter. READY or RESUMED resets the counter. An expired session starts fresh. Invalid credentials and fatal intent or configuration errors stop login.
+- One login tracks a global cooldown plus separate cooldowns for channel messages and interaction callbacks. Bot-authenticated sends are spaced at least 21 ms apart. The client reads rate-limit reset headers and retries HTTP 429 up to twice when Discord supplies a delay that fits the 2.5-second request budget.
+- Long waits fail the current action and preserve its cooldown. Requests run synchronously. There is no durable queue, per-channel bucket isolation, cross-process coordination, sharding or deferred response support. Keep handlers short.
 
 The [Blood toolchain and TLS library](https://github.com/anomalyco/blood/blob/dev/.github/SECURITY.md) are pre-alpha and unaudited. Use a dedicated test bot. Live Gateway Hello verified on Windows. Authenticated operations tested with fixtures and HTTP stubs only.
 

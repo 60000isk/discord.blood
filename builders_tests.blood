@@ -1,0 +1,56 @@
+namespace discord
+
+test "rich reply encodes a field and an action row" {
+    let embed = Embed { title: "A \"quote\"", description: "hello\nworld" }
+    embed.add_field(Field { name: "Status", value: "OK", inline: true })
+    let btn = Button { custom_id: "more", label: "More", style: 3 }
+    let reply = Reply { embeds: [embed], buttons: [btn], ephemeral: true }
+    assert reply.valid()
+    let data = std.json.Value.parse(message(reply))?.get("data")?
+    assert data.get("flags")?.as_u64() == .Some(64)
+    let first = data.get("embeds")?.at(0)?
+    assert first.get("title")?.as_str() == .Some("A \"quote\"")
+    assert first.get("fields")?.at(0)?.get("inline")?.as_bool() == .Some(true)
+    let row = data.get("components")?.at(0)?
+    assert row.get("type")?.as_u64() == .Some(1)
+    let button = row.get("components")?.at(0)?
+    assert button.get("type")?.as_u64() == .Some(2)
+    assert button.get("custom_id")?.as_str() == .Some("more")
+}
+
+test "reject empty and duplicate buttons" {
+    let a = Button { custom_id: "a", label: "First" }
+    let b = Button { custom_id: "a", label: "Second" }
+    let duplicate = Reply { buttons: [a, b] }
+    assert !duplicate.valid()
+    let empty = Reply {}
+    assert !empty.valid()
+}
+
+test "command options serialize with Discord type codes" {
+    let b = CommandBuilder.new("roll", "Roll dice")
+    b.add(.Integer, "count", "Dice", true)?
+    b.add(.Boolean, "private", "Hide result", false)?
+    let options = std.json.Value.parse(b.build()?)?.get("options")?
+    assert options.at(0)?.get("type")?.as_u64() == .Some(4)
+    assert options.at(1)?.get("required")?.as_bool() == .Some(false)
+    try {
+        b.add(.Text, "late", "Required after optional", true)?
+        assert false
+    } catch { Error.Config => { assert b.options.len() == 2 }, _ => ? }
+    try {
+        b.add(.Text, "count", "Duplicate", false)?
+        assert false
+    } catch { Error.Config => { assert b.options.len() == 2 }, _ => ? }
+}
+
+test "extract button ID and slash argument" {
+    let click = Event { kind: .InteractionCreate, data: std.json.Value.parse("{\"type\":3,\"data\":{\"custom_id\":\"ping:again\"}}")? }
+    assert click.custom_id() == "ping:again"
+    assert click.command_name().is_empty()
+    let data = std.json.Value.parse("{\"data\":{\"name\":\"ping\",\"options\":[{\"name\":\"note\",\"value\":\"Hi\"}]}}")?
+    let cmd = Event { kind: .InteractionCreate, data }
+    assert cmd.option("absent") is .None
+    if cmd.option("note") is .Some(value) { assert value.as_str() == .Some("Hi") }
+    else { assert false }
+}

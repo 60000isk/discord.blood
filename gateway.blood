@@ -1,6 +1,10 @@
 namespace discord
 
 struct Session {
+    id: str = "",
+    endpoint: str = "wss://gateway.discord.gg",
+    limits: Limits = Limits {},
+    attempts: u64 = 0,
     interval: u64 = 0,
     deadline: u64 = 0,
     waiting: bool = false,
@@ -32,9 +36,20 @@ fn receive(mut state: Session, body: str, token: str, intents: u64, now: u64, ji
         state.interval = ms * 1000000
         state.deadline = now + state.interval * jitter / 256
         let key = std.json.encode(token)
+        if !state.id.is_empty() {
+            if state.sequence is .Some(seq) {
+                let id = std.json.encode(state.id)
+                return .Send("{\"op\":6,\"d\":{\"token\":$key,\"session_id\":$id,\"seq\":$seq}}")
+            }
+        }
         return .Send("{\"op\":2,\"d\":{\"token\":$key,\"intents\":$intents,\"properties\":{\"os\":\"blood\",\"browser\":\"discord.blood\",\"device\":\"discord.blood\"}}}")
     }
-    if op == 7 || op == 9 { fail Error.Reconnect }
+    if op == 7 { fail Error.Reconnect }
+    if op == 9 {
+        let resumable = packet.get("d") ?? fail Error.Gateway
+        if !(resumable.as_bool() ?? false) { forget(mut state) }
+        fail Error.Reconnect
+    }
     if state.interval == 0 { fail Error.Gateway }
     if op == 11 {
         state.waiting = false
@@ -47,7 +62,19 @@ fn receive(mut state: Session, body: str, token: str, intents: u64, now: u64, ji
     let name = packet.get("t") ?? fail Error.Gateway
     let kind = name.as_str() ?? fail Error.Gateway
     let data = packet.get("d") ?? fail Error.Gateway
-    if kind == "READY" { return .Dispatch(Event { kind: .Ready, data }) }
+    if kind == "READY" {
+        state.attempts = 0
+        if data.get_view("session_id") is .Some(id) { state.id = id.as_str() ?? "" }
+        if data.get_view("resume_gateway_url") is .Some(url) {
+            let base = url.as_str() ?? ""
+            if trusted_gateway(base) { state.endpoint = base }
+        }
+        return .Dispatch(Event { kind: .Ready, data })
+    }
+    if kind == "RESUMED" {
+        state.attempts = 0
+        return .Dispatch(Event { kind: .Resumed, data })
+    }
     if kind == "INTERACTION_CREATE" { return .Dispatch(Event { kind: .InteractionCreate, data }) }
     if kind == "MESSAGE_CREATE" {
         if data.get_view("author") is .Some(author) {
@@ -63,37 +90,102 @@ fn receive(mut state: Session, body: str, token: str, intents: u64, now: u64, ji
 fn read_step(mut conn: http.WsConn, mut state: Session, token: str, intents: u64, jitter: u64)
     -> Step needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let now = std.sys.Clock.now()
+    if now >= state.deadline && state.interval == 0 { fail Error.Transport }
     if now >= state.deadline { return heartbeat(mut state, now, true)? }
     let result = try { conn.next_event(state.deadline)? } catch {
-        http.WsConnError.Transport(http.FetchError.Timeout {}) => return heartbeat(mut state, std.sys.Clock.now(), true)?,
+        http.WsConnError.Transport(http.FetchError.Timeout {}) => {
+            if state.interval == 0 { fail Error.Transport }
+            return heartbeat(mut state, std.sys.Clock.now(), true)?
+        },
         _ => fail Error.Transport,
     }
     if result is .Some(ev) {
         match ev {
             .Message(.Text(text)) => receive(mut state, text, token, intents, std.sys.Clock.now(), jitter)?,
+            .Closed(.Clean(.Status { code, .. })) => fail Error.Closed(code),
             .Closed(_) => fail Error.Reconnect,
             _ => Step.Skip,
         }
     } else { fail Error.Reconnect }
 }
 
+// A resume URL receives the token. Only allow Discord Gateway hostnames.
+fn trusted_gateway(url: str) -> bool {
+    if !url.starts_with("wss://gateway") || !url.ends_with(".discord.gg") { return false }
+    let i: u64 = 0
+    for b in std.bytes.of_str(url) {
+        if i >= 6 && !(b >= 97 && b <= 122) && !(b >= 48 && b <= 57) && b != 45 && b != 46 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn forget(mut state: Session) {
+    state.id = ""
+    state.endpoint = "wss://gateway.discord.gg"
+    state.sequence = .None
+}
+
+fn recover(mut state: Session, error: Error, jitter: u64) -> u64 fails { Error } {
+    if error is .Closed(code) {
+        if code == 4004 || (code >= 4010 && code <= 4014) { fail Error.Closed(code) }
+        if code == 4007 || code == 4009 { forget(mut state) }
+    }
+    if state.attempts >= 8 { fail Error.Reconnect }
+    state.interval = 0
+    state.waiting = false
+    let delay: u64 = 1000
+    let n = state.attempts
+    while n > 0 && delay < 32000 {
+        delay *= 2
+        n -= 1
+    }
+    state.attempts += 1
+    if state.id.is_empty() && delay < 5000 { delay = 5000 }
+    delay + jitter * 4
+}
+
 pub fn Client.login(c: Client, token: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
     fails { Error } {
     if token.is_empty() { fail Error.Config }
-    let bytes = std.sys.Random.bytes(1) ?? fail Error.Transport
-    let jitter = bytes[0].to_u64()
+    let state = Session {}
+    loop {
+        let bytes = std.sys.Random.bytes(2) ?? fail Error.Transport
+        let cause = try {
+            connect(c, token, mut state, bytes[0].to_u64())?
+            Error.Reconnect
+        } catch {
+            Error.Closed(code) => Error.Closed(code),
+            Error.Reconnect => Error.Reconnect,
+            Error.Transport => Error.Transport,
+            Error.MissedAck => Error.MissedAck,
+            _ => ?,
+        }
+        let delay = recover(mut state, cause, bytes[1].to_u64())?
+        std.sys.Stdio.write_out("Reconnecting in $delay ms\n") ?? ()
+        std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
+    }
+}
+
+fn connect(c: Client, token: str, mut state: Session, jitter: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    fails { Error } {
+    let base = state.endpoint
     provide { http.DnsLookup } {
-        let conn = http.WsConn.connect("wss://gateway.discord.gg/?v=10&encoding=json", [], .None, http.WsDialConfig {}) ?? fail Error.Transport
+        let conn = http.WsConn.connect("$base/?v=10&encoding=json", [], .None, http.WsDialConfig {}) ?? fail Error.Transport
         defer conn.abort()
-        let state = Session { deadline: std.sys.Clock.now() + 15000000000 }
+        state.deadline = std.sys.Clock.now() + 15000000000
         provide { http.ClientFetch(http.ClientFetchConfig.default()) } {
             loop {
                 match read_step(mut conn, mut state, token, c.intents, jitter)? {
                     .Skip => (),
                     .Send(text) => { conn.send_text(text, std.sys.Clock.now() + 5000000000) ?? fail Error.Transport },
                     .Dispatch(event) => {
-                        try { run_actions(c, event, token)? } catch {
+                        try { run_actions(mut state.limits, c, event, token)? } catch {
+                            Error.BadReply => { std.sys.Stdio.write_out("Invalid Discord reply payload\n") ?? () },
                             Error.Status(status) => { std.sys.Stdio.write_out("Discord REST returned HTTP $status\n") ?? () },
                             Error.Transport => { std.sys.Stdio.write_out("Discord REST transport error\n") ?? () },
                             _ => ?,

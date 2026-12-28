@@ -18,14 +18,17 @@ pub struct Command {
 }
 
 pub struct Reply {
-    content: str,
+    content: str = "",
+    embeds: Vec<Embed> = [],
+    buttons: Vec<Button> = [],
     ephemeral: bool = false,
 }
 
 pub fn message(reply: Reply) -> str {
     let flags: u64 = if reply.ephemeral { 64 } else { 0 }
     let text = std.json.encode(reply.content)
-    "{\"type\":4,\"data\":{\"content\":$text,\"flags\":$flags,\"allowed_mentions\":{\"parse\":[]}}}"
+    let extra = rich_fields(reply)
+    "{\"type\":4,\"data\":{\"content\":$text,\"flags\":$flags,\"allowed_mentions\":{\"parse\":[]}$extra}}"
 }
 
 // Accept only authenticated Discord interaction bodies.

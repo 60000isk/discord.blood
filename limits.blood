@@ -1,0 +1,48 @@
+namespace discord
+
+// Keep only deadlines, never interaction tokens or entire request paths.
+@derive(Copy)
+struct Limits {
+    global_until: u64 = 0,
+    channel_until: u64 = 0,
+    callback_until: u64 = 0,
+}
+
+fn delay_ms(seconds: f64) -> u64 {
+    if seconds <= 0.0 || seconds > 86400.0 { return 0 }
+    (seconds * 1000.0).to_u64() + 1
+}
+
+fn observe(mut limits: Limits, response: http.ClientResponse, callback: bool, now: u64) -> bool {
+    let throttled = response.status == 429
+    let exhausted = response.headers.get("X-RateLimit-Remaining") == .Some("0")
+    if !throttled && !exhausted { return false }
+    let global = response.headers.get("X-RateLimit-Global") == .Some("true")
+    let delay: u64 = 0
+    if exhausted {
+        let reset = response.headers.get("X-RateLimit-Reset-After") ?? ""
+        delay = delay_ms(std.num.parse_f64(reset) ?? 0.0)
+    }
+    if throttled {
+        let header = response.headers.get("Retry-After") ?? ""
+        let header_ms = delay_ms(std.num.parse_f64(header) ?? 0.0)
+        if header_ms > delay { delay = header_ms }
+        let info = std.json.Value.parse_bytes(response.body.view_of()) ?? std.json.Value.parse("{}") ?? return false
+        if info.get_view("global") is .Some(flag) { global = global || (flag.as_bool() ?? false) }
+        if info.get_view("retry_after") is .Some(field) {
+            let wait = delay_ms(field.as_f64() ?? 0.0)
+            if wait > delay { delay = wait }
+        }
+    }
+    if delay == 0 { return false }
+    let until = now + delay * 1000000
+    if global { limits.global_until = until }
+    else if callback { limits.callback_until = until }
+    else if until > limits.channel_until { limits.channel_until = until }
+    true
+}
+
+fn deadline(limits: Limits, callback: bool) -> u64 {
+    let route = if callback { limits.callback_until } else { limits.channel_until }
+    if route > limits.global_until { route } else { limits.global_until }
+}

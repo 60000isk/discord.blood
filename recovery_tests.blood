@@ -1,0 +1,107 @@
+namespace discord
+
+test "ready stores the resume URL and reconnect resumes from the last sequence" {
+    let s = Session { interval: 1000, waiting: true }
+    let packet = "{\"op\":0,\"s\":42,\"t\":\"READY\",\"d\":{\"session_id\":\"session\",\"resume_gateway_url\":\"wss://gateway-us-east1-b.discord.gg\"}}"
+    let _ = receive(mut s, packet, "", 1, 0, 0)?
+    assert s.endpoint == "wss://gateway-us-east1-b.discord.gg"
+    let _ = receive(mut s, "{\"op\":0,\"s\":45,\"t\":\"OTHER\",\"d\":{}}", "", 1, 0, 0)?
+    assert recover(mut s, .MissedAck, 0)? == 1000
+    assert !s.waiting
+    let hello = "{\"op\":10,\"d\":{\"heartbeat_interval\":41250}}"
+    if receive(mut s, hello, "fake", 1, 1, 2)? is .Send(text) {
+        assert text == "{\"op\":6,\"d\":{\"token\":\"fake\",\"session_id\":\"session\",\"seq\":45}}"
+    } else { assert false }
+    let resumed = "{\"op\":0,\"s\":46,\"t\":\"RESUMED\",\"d\":{}}"
+    if receive(mut s, resumed, "", 1, 0, 0)? is .Dispatch(event) {
+        assert event.kind == .Resumed
+    } else { assert false }
+    assert s.attempts == 0
+}
+
+test "invalid sessions either resume or clear state" {
+    let s = Session { id: "s", sequence: .Some(3) }
+    for flag in ["true", "false"] {
+        try {
+            let _ = receive(mut s, "{\"op\":9,\"d\":$flag}", "", 1, 0, 0)?
+            assert false
+        } catch { Error.Reconnect => { assert s.id.is_empty() == (flag == "false") }, _ => ? }
+    }
+    assert s.sequence is .None
+}
+
+test "fatal closes stop and expired sessions reidentify with bounded retries" {
+    let s = Session { id: "s", sequence: .Some(1) }
+    for code in [4004u16, 4013u16, 4014u16] {
+        try { let _ = recover(mut s, .Closed(code), 0)?
+            assert false
+        } catch { Error.Closed(actual) => { assert actual == code }, _ => ? }
+    }
+    assert recover(mut s, .Closed(4009), 0)? == 5000
+    assert s.id.is_empty()
+    assert s.sequence is .None
+    s.attempts = 8
+    try { let _ = recover(mut s, .Transport, 0)?
+        assert false
+    } catch { Error.Reconnect => { assert s.attempts == 8 }, _ => ? }
+}
+
+test "resume host cannot redirect a token outside Discord" {
+    assert trusted_gateway("wss://gateway.discord.gg")
+    assert !trusted_gateway("wss://gateway.discord.gg.invalid")
+    assert !trusted_gateway("wss://gateway.example/path.discord.gg")
+    assert !trusted_gateway("ws://gateway.discord.gg")
+}
+
+test "global retry and route reset use independent monotonic deadlines" {
+    let limits = Limits {}
+    let body = std.bytes.of_str("{\"global\":true,\"retry_after\":0.25}")
+    let response = http.ClientResponse { status: 429, body }
+    assert observe(mut limits, response, false, 0)
+    assert deadline(limits, true) == 251000000
+    let headers = http.ClientHeaders.new()
+    headers.set("X-RateLimit-Remaining", "0")?
+    headers.set("X-RateLimit-Reset-After", "1.5")?
+    assert observe(mut limits, http.ClientResponse { status: 200, headers }, false, 0)
+    assert deadline(limits, false) == 1501000000
+    assert deadline(limits, true) == 251000000
+}
+
+test "repeated 429 responses stop after two retries" {
+    let limits = Limits {}
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/api/v10/channels/1/messages", 429, "{\"retry_after\":0.1}")
+        try {
+            post(mut limits, "channels/1/messages", "{}", "fake")?
+            assert false
+        } catch { Error.Status(code) => { assert code == 429 }, _ => ? }
+        assert http.ClientStubCtrl.requests().len() == 3
+        assert std.sys.Clock.TestControl.reading() >= 200000000
+    }
+}
+
+test "large retry-after header prevents immediate retries" {
+    let limits = Limits {}
+    let headers = http.ClientHeaders.new()
+    headers.set("Retry-After", "10")?
+    assert observe(mut limits, http.ClientResponse { status: 429, headers }, false, 0)
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        try {
+            post(mut limits, "channels/1/messages", "{}", "fake")?
+            assert false
+        } catch { Error.Status(code) => { assert code == 429 }, _ => ? }
+        assert http.ClientStubCtrl.requests().len() == 0
+    }
+}
+
+
+test "channel requests are paced without delaying interaction callbacks" {
+    let limits = Limits {}
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/api/v10/channels/1/messages", 200, "{}")
+        post(mut limits, "channels/1/messages", "{}", "fake")?
+        assert deadline(limits, true) == 0
+        post(mut limits, "channels/1/messages", "{}", "fake")?
+        assert std.sys.Clock.TestControl.reading() >= 21000000
+    }
+}
