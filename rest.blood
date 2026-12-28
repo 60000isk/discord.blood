@@ -1,0 +1,67 @@
+namespace discord
+
+@derive(Copy)
+pub enum Error { Config, Transport, Status(u16), Gateway, Reconnect, MissedAck }
+
+fn snowflake(id: str) -> bool {
+    if id.is_empty() || id.len() > 20 { return false }
+    for b in std.bytes.of_str(id) {
+        if b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+fn post(path: str, body: str, token: str) needs { http.Client } fails { Error } {
+    let url = "https://discord.com/api/v10/$path"
+    let req = http.ClientRequest.post(url).with_json_body(body).with_timeout(http.ClientTimeout { total_ms: 2500 })
+    let agent = req.with_header("User-Agent", "DiscordBot (https://github.com/loserxxxxx/discord.blood, 1.0.0-alpha.2)") ?? fail Error.Config
+    let request = if token.is_empty() { move agent } else {
+        agent.with_header("Authorization", "Bot $token") ?? fail Error.Config
+    }
+    let response = http.Client.execute(request) ?? fail Error.Transport
+    if response.status < 200 || response.status >= 300 { fail Error.Status(response.status) }
+}
+
+pub struct Registration { app: str, guild: str, definition: str }
+
+pub fn register(token: str, target: Registration)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { Error } {
+    let app = target.app
+    let guild = target.guild
+    if !snowflake(app) || !snowflake(guild) || token.is_empty() { fail Error.Config }
+    provide { http.DnsLookup } {
+        provide { http.ClientFetch(http.ClientFetchConfig.default()) } {
+            post("applications/$app/guilds/$guild/commands", target.definition, token)?
+        }
+    }
+}
+
+fn run_actions(c: Client, event: Event, token: str)
+    needs { http.Client, std.sys.Stdio } fails { Error } {
+    let answered = false
+    for action in c.emit(event) {
+        match action {
+            .Ignore => (),
+            .Log(line) => { std.sys.Stdio.write_out("$line\n") ?? () },
+            .Reply(reply) => {
+                if event.kind == .InteractionCreate && !answered {
+                    let id = event.text("id")
+                    let key = event.text("token")
+                    if !snowflake(id) || key.is_empty() || key.contains("/") || key.contains("?") || key.contains("#") {
+                        fail Error.Gateway
+                    }
+                    post("interactions/$id/$key/callback", message(reply), "")?
+                    answered = true
+                }
+            },
+            .Send(content) => {
+                if event.kind == .MessageCreate {
+                    let channel = event.text("channel_id")
+                    if !snowflake(channel) { fail Error.Gateway }
+                    let text = std.json.encode(content)
+                    post("channels/$channel/messages", "{\"content\":$text,\"allowed_mentions\":{\"parse\":[]}}", token)?
+                }
+            },
+        }
+    }
+}

@@ -1,0 +1,106 @@
+namespace discord
+
+struct Session {
+    interval: u64 = 0,
+    deadline: u64 = 0,
+    waiting: bool = false,
+    sequence: Option<u64> = .None,
+}
+
+enum Step { Skip, Send(str), Dispatch(Event) }
+
+fn heartbeat(mut state: Session, now: u64, scheduled: bool) -> Step fails { Error } {
+    if state.interval == 0 { fail Error.Gateway }
+    if scheduled && state.waiting { fail Error.MissedAck }
+    state.deadline = now + state.interval
+    state.waiting = true
+    let seq = std.json.encode(state.sequence)
+    .Send("{\"op\":1,\"d\":$seq}")
+}
+
+fn receive(mut state: Session, body: str, token: str, intents: u64, now: u64, jitter: u64)
+    -> Step fails { Error } {
+    let packet = std.json.Value.parse(body) ?? fail Error.Gateway
+    let code = packet.get("op") ?? fail Error.Gateway
+    let op = code.as_u64() ?? fail Error.Gateway
+    if op == 10 {
+        if state.interval != 0 { fail Error.Gateway }
+        let data = packet.get("d") ?? fail Error.Gateway
+        let field = data.get("heartbeat_interval") ?? fail Error.Gateway
+        let ms = field.as_u64() ?? fail Error.Gateway
+        if ms < 100 || ms > 600000 { fail Error.Gateway }
+        state.interval = ms * 1000000
+        state.deadline = now + state.interval * jitter / 256
+        let key = std.json.encode(token)
+        return .Send("{\"op\":2,\"d\":{\"token\":$key,\"intents\":$intents,\"properties\":{\"os\":\"blood\",\"browser\":\"discord.blood\",\"device\":\"discord.blood\"}}}")
+    }
+    if op == 7 || op == 9 { fail Error.Reconnect }
+    if state.interval == 0 { fail Error.Gateway }
+    if op == 11 {
+        state.waiting = false
+        return .Skip
+    }
+    if op == 1 { return heartbeat(mut state, now, false)? }
+    if op != 0 { return .Skip }
+    let seq = packet.get("s") ?? fail Error.Gateway
+    state.sequence = .Some(seq.as_u64() ?? fail Error.Gateway)
+    let name = packet.get("t") ?? fail Error.Gateway
+    let kind = name.as_str() ?? fail Error.Gateway
+    let data = packet.get("d") ?? fail Error.Gateway
+    if kind == "READY" { return .Dispatch(Event { kind: .Ready, data }) }
+    if kind == "INTERACTION_CREATE" { return .Dispatch(Event { kind: .InteractionCreate, data }) }
+    if kind == "MESSAGE_CREATE" {
+        if data.get_view("author") is .Some(author) {
+            if author.get_view("bot") is .Some(bot) {
+                if bot.as_bool() ?? false { return .Skip }
+            }
+        }
+        return .Dispatch(Event { kind: .MessageCreate, data })
+    }
+    .Skip
+}
+
+fn read_step(mut conn: http.WsConn, mut state: Session, token: str, intents: u64, jitter: u64)
+    -> Step needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= state.deadline { return heartbeat(mut state, now, true)? }
+    let result = try { conn.next_event(state.deadline)? } catch {
+        http.WsConnError.Transport(http.FetchError.Timeout {}) => return heartbeat(mut state, std.sys.Clock.now(), true)?,
+        _ => fail Error.Transport,
+    }
+    if result is .Some(ev) {
+        match ev {
+            .Message(.Text(text)) => receive(mut state, text, token, intents, std.sys.Clock.now(), jitter)?,
+            .Closed(_) => fail Error.Reconnect,
+            _ => Step.Skip,
+        }
+    } else { fail Error.Reconnect }
+}
+
+pub fn Client.login(c: Client, token: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    fails { Error } {
+    if token.is_empty() { fail Error.Config }
+    let bytes = std.sys.Random.bytes(1) ?? fail Error.Transport
+    let jitter = bytes[0].to_u64()
+    provide { http.DnsLookup } {
+        let conn = http.WsConn.connect("wss://gateway.discord.gg/?v=10&encoding=json", [], .None, http.WsDialConfig {}) ?? fail Error.Transport
+        defer conn.abort()
+        let state = Session { deadline: std.sys.Clock.now() + 15000000000 }
+        provide { http.ClientFetch(http.ClientFetchConfig.default()) } {
+            loop {
+                match read_step(mut conn, mut state, token, c.intents, jitter)? {
+                    .Skip => (),
+                    .Send(text) => { conn.send_text(text, std.sys.Clock.now() + 5000000000) ?? fail Error.Transport },
+                    .Dispatch(event) => {
+                        try { run_actions(c, event, token)? } catch {
+                            Error.Status(status) => { std.sys.Stdio.write_out("Discord REST returned HTTP $status\n") ?? () },
+                            Error.Transport => { std.sys.Stdio.write_out("Discord REST transport error\n") ?? () },
+                            _ => ?,
+                        }
+                    },
+                }
+            }
+        }
+    }
+}

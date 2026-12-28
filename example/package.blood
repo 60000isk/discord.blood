@@ -1,1 +1,1 @@
-Package { name: "ping", entry: "ping.main", deps: [Dep { name: "discord" }] }
+Package { name: "ping", entry: "ping.main", deps: [Dep { name: "discord", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }] }

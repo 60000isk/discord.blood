@@ -1,0 +1,104 @@
+namespace discord
+
+fn observer(e: Event) -> Action { .Log(e.command_name()) }
+fn pong(e: Event) -> Action { .Reply(Reply { content: "Pong!" }) }
+fn say(e: Event) -> Action { .Send(e.text("content")) }
+
+test "hello schedules jitter and identifies" {
+    let state = Session {}
+    let hello = "{\"op\":10,\"d\":{\"heartbeat_interval\":41250},\"s\":null,\"t\":null}"
+    let result = receive(mut state, hello, "fake", 513, 100, 128)?
+    assert state.deadline == 20625000100
+    if result is .Send(json) {
+        let data = std.json.Value.parse(json)?.get("d")?
+        assert data.get("token")?.as_str() == .Some("fake")
+        assert data.get("intents")?.as_u64() == .Some(513)
+    } else { assert false }
+    if heartbeat(mut state, state.deadline, true)? is .Send(body) {
+        assert body == "{\"op\":1,\"d\":null}"
+    } else { assert false }
+}
+
+test "heartbeat tracks unhandled events and detects missing ack" {
+    let state = Session { interval: 1000 }
+    let _ = receive(mut state, "{\"op\":0,\"s\":8,\"t\":\"OTHER\",\"d\":{}}", "", 1, 0, 0)?
+    if receive(mut state, "{\"op\":1}", "", 1, 0, 0)? is .Send(body) {
+        assert body == "{\"op\":1,\"d\":8}"
+    } else { assert false }
+    let _ = receive(mut state, "{\"op\":11}", "", 1, 0, 0)?
+    assert !state.waiting
+    let _ = heartbeat(mut state, 10, true)?
+    let missed = try { let _ = heartbeat(mut state, 1010, true)?
+        false
+    } catch { Error.MissedAck => true, _ => ? }
+    assert missed
+}
+
+test "ordered listeners and single interaction callback without bot authorization" {
+    let c = Client.new(1)
+    c.on(.Ready, say)
+    c.on(.InteractionCreate, observer)
+    c.on(.InteractionCreate, pong)
+    c.on(.InteractionCreate, pong)
+    let state = Session { interval: 1000 }
+    let body = "{\"op\":0,\"s\":1,\"t\":\"INTERACTION_CREATE\",\"d\":{\"id\":\"123\",\"token\":\"abc\",\"data\":{\"name\":\"ping\"}}}"
+    if receive(mut state, body, "", 1, 0, 0)? is .Dispatch(event) {
+        let actions = c.emit(event)
+        assert actions.len() == 3
+        assert actions[0] is .Log("ping")
+        provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_post("/api/v10/interactions/123/abc/callback", 204, "")
+            run_actions(c, event, "secret")?
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == 1
+            assert !requests[0].headers.contains("Authorization")
+        }
+    } else { assert false }
+}
+
+test "message sends to original channel and skips bot authors" {
+    let c = Client.new(513)
+    c.on(.MessageCreate, say)
+    let state = Session { interval: 1000 }
+    let bot = "{\"op\":0,\"s\":2,\"t\":\"MESSAGE_CREATE\",\"d\":{\"author\":{\"bot\":true}}}"
+    assert receive(mut state, bot, "", 1, 0, 0)? is .Skip
+    let data = std.json.Value.parse("{\"channel_id\":\"99\",\"content\":\"hello\"}")?
+    provide { std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/api/v10/channels/99/messages", 200, "{}")
+        run_actions(c, Event { kind: .MessageCreate, data }, "fake")?
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[0].headers.get("Authorization") == .Some("Bot fake")
+    }
+}
+
+test "reconnect requests end session" {
+    let state = Session {}
+    for packet in ["{\"op\":7}", "{\"op\":9,\"d\":false}"] {
+        let reconnect = try { let _ = receive(mut state, packet, "", 1, 0, 0)?
+            false
+        } catch { Error.Reconnect => true, _ => ? }
+        assert reconnect
+    }
+}
+
+test "ready listener dispatches login event" {
+    let client = Client.new(1)
+    client.on(.Ready, observer)
+    let state = Session { interval: 1000 }
+    let ready = "{\"op\":0,\"t\":\"READY\",\"d\":{},\"s\":1}"
+    if receive(mut state, ready, "", 1, 0, 0)? is .Dispatch(event) {
+        assert event.kind == .Ready
+        assert client.emit(event).len() == 1
+    } else { assert false }
+}
+
+test "REST failure reports status" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/api/v10/channels/99/messages", 429, "{}")
+        let code = try {
+            post("channels/99/messages", "{}", "fake")?
+            0u16
+        } catch { Error.Status(status) => status, _ => ? }
+        assert code == 429
+    }
+}

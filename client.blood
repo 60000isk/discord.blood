@@ -1,0 +1,55 @@
+namespace discord
+
+@derive(Copy, std.Eq)
+pub enum EventType { Ready, MessageCreate, InteractionCreate }
+
+pub struct Event {
+    kind: EventType,
+    data: std.json.Value,
+}
+
+pub fn Event.text(e: Event, key: str) -> str {
+    if e.data.get_view(key) is .Some(value) {
+        return value.as_str() ?? ""
+    }
+    ""
+}
+
+pub fn Event.command_name(e: Event) -> str {
+    if e.data.get_view("data") is .Some(data) {
+        if data.get_view("name") is .Some(name) { return name.as_str() ?? "" }
+    }
+    ""
+}
+
+pub enum Action { Ignore, Log(str), Reply(Reply), Send(str) }
+
+@derive(Copy)
+struct Listener {
+    kind: EventType,
+    callback: fn(Event) -> Action,
+}
+
+pub struct Client {
+    intents: u64,
+    listeners: Vec<Listener>,
+}
+
+pub fn Client.new(intents: u64) -> Client {
+    Client { intents, listeners: [] }
+}
+
+pub fn Client.on(mut c: Client, kind: EventType, callback: fn(Event) -> Action) {
+    c.listeners.push(Listener { kind, callback })
+}
+
+pub fn Client.emit(c: Client, event: Event) -> Vec<Action> {
+    let actions: Vec<Action> = []
+    for listener in c.listeners {
+        if listener.kind == event.kind {
+            let callback = listener.callback
+            actions.push(callback(event).clone())
+        }
+    }
+    actions
+}

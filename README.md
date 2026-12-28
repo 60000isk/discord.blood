@@ -1,55 +1,84 @@
 # discord.blood
 
-Build Discord slash commands in [Blood](https://blood-lang.org/). The first alpha ships a working `/ping` handler, JSON responses with mentions disabled, and an optional Node.js adapter for signed HTTP requests and guild registration.
+Build Discord bots in Blood. Alpha 2 connects to the Discord Gateway over TLS and sends replies over HTTPS. No Node.js, npm, public web server or tunnel is required.
 
 ```blood
-fn route(cmd: discord.Command) -> discord.Reply {
-    if cmd.name == "ping" {
-        return discord.Reply { content: "Pong!" }
+fn command(event: discord.Event) -> discord.Action {
+    if event.command_name() == "ping" {
+        return .Reply(discord.Reply { content: "Pong!" })
     }
-    discord.Reply { content: "Unknown command", ephemeral: true }
+    .Ignore
 }
 ```
 
-## Install the Blood library
+Inside your entry point, register listeners and start a session.
 
-From an existing Blood project, run
-
-```sh
-blood pkg add github:loserxxxxx/discord.blood@v1.0.0-alpha.1 --name discord
+```blood
+let client = discord.Client.new(1)
+client.on(.Ready, ready)
+client.on(.InteractionCreate, command)
+client.login(token)?
 ```
 
-The library itself has no third-party dependencies. See [the example](example/main.blood) for an entry point and [the tests](interaction_tests.blood) for payloads.
+See the [complete bot](example/main.blood) for service requirements, environment setup and an optional message listener.
 
-## Try the bot locally
+## Run the example
 
-Use Blood 0.0.25 with its native build tools and Node.js 24. No npm install or Discord credentials are needed for the tests.
+Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and its native toolchain. Tested on Windows x64. Run from the repo root.
 
 ```sh
 git clone https://github.com/loserxxxxx/discord.blood.git
 cd discord.blood
+blood pkg fetch
 blood check
-blood test --engine vm
+blood test
 blood build ping.main -o bot.exe
-node --test adapter.test.mjs
 ```
 
-On macOS and Linux, use `-o bot` instead of `-o bot.exe`. The adapter looks for the executable in the working directory or at `BLOOD_BOT`. The tests sign local requests with a temporary key and mock the Discord registration API.
+For macOS or Linux, change the output to `bot` and use `./bot`. Tests use native execution because the HTTP stub requires host services.
 
-## Connect a test server
+1. Create an app in the [Developer Portal](https://discord.com/developers/applications). Install it in a test server with the `bot` and `applications.commands` scopes. For channel messages grant View Channel and Send Messages.
+2. Leave the Interactions Endpoint URL empty for Gateway interaction delivery. **Migrating from alpha 1?** Clearing an existing endpoint switches the app away from webhooks. Stop the old adapter and coordinate that switch before using this bot.
+3. Provide `DISCORD_BOT_TOKEN` via a secret manager or the environment. Use the raw token without the Bot prefix. Never commit it. Set `DISCORD_APP_ID` and `DISCORD_GUILD_ID` to the application and test server IDs for registration.
+4. Run `./bot.exe register` to create or update the guild's `/ping` command. Run `./bot.exe` to connect, then try `/ping`.
+5. Optional: enable Message Content Intent in the Portal and set `DISCORD_MESSAGES=1` before launching to try `!ping`. This opts into Guilds, Guild Messages and Message Content (33281). Default intents are Guilds only (1).
 
-1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications) and install it in your test server with the applications.commands scope.
-2. Set `DISCORD_PUBLIC_KEY` to the application's public key. Run `node adapter.mjs`. The adapter listens on `127.0.0.1:3000` by default. Set `PORT` to change it.
-3. Forward a public HTTPS endpoint to the local adapter with a reverse proxy or tunnel. Preserve the original body and signature headers. Set the application's Interactions Endpoint URL to the public URL ending in `/interactions`. Discord verifies the endpoint with a signed PING.
-4. In a separate shell, set `DISCORD_APP_ID`, `DISCORD_GUILD_ID` (server ID), and `DISCORD_BOT_TOKEN` via your environment or secret manager. Run `node adapter.mjs register` once. This creates or updates the guild's chat command named `ping`. Keep the token out of source control and the serving process.
-5. Try `/ping` in that server. Expect **Pong!** Edit [example/main.blood](example/main.blood) and rebuild to change the reply.
+## Add to another project
 
-## API and limits
+For a standalone project, use this `package.blood` with [main.blood](example/main.blood) and run `blood pkg lock`. Adjust the package name and entry for existing projects. In a workspace move the grants to `workspace.blood`. Blood requires explicit permissions for the native HTTP dependency tree.
 
-- `discord.dispatch(body, route)?` accepts authenticated JSON. It returns a PONG for endpoint verification, routes chat commands by name, and returns `.None` for unsupported interaction types. Invalid payloads can raise `std.json.Bad`. Your own HTTP server must [verify signatures](https://docs.discord.com/developers/interactions/overview) before calling dispatch.
-- `discord.message(reply)` serializes a text response. Set `ephemeral: true` to show it only to the caller.
-- `discord.slash_command(name, description)` builds a [command definition](https://docs.discord.com/developers/interactions/application-commands). Empty stdin asks the example executable for this definition.
-- The example adapter starts a process for each verified request, with a two-second timeout and up to eight simultaneous handlers. It targets small test bots. The timestamp check limits replay to five minutes. Use idempotency checks before adding side effects.
-- This alpha handles immediate responses to simple slash commands. Options, Gateway events, deferred replies, and general REST rate-limit handling remain open work. Tested locally on Windows, pending live Discord validation.
+```blood
+Package {
+    name: "ping"
+    entry: "ping.main"
+    deps: [
+        Dep { name: "discord", source: .Git { url: "https://github.com/loserxxxxx/discord.blood.git", tag: "v1.0.0-alpha.2" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["discord", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["discord", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["discord", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["discord", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
 
-[MIT license](LICENSE)
+## Events and actions
+
+Listeners are named Blood functions of type `fn(discord.Event) -> discord.Action`. Matching callbacks run in registration order. They can read the raw Gateway data through `event.data`. Treat interaction tokens and member information as private.
+
+| Event | Useful fields | Action |
+| --- | --- | --- |
+| `.Ready` | `event.data` | `.Log("Connected")` |
+| `.InteractionCreate` | `event.command_name()` | `.Reply(discord.Reply { content: "Hi", ephemeral: true })` |
+| `.MessageCreate` | `event.text("content")` | `.Send("Hi")` |
+
+All listeners can return `.Ignore` or `.Log(text)`. Only the first interaction reply is sent. Message events from bots are filtered. Replies and sends disable automatic mentions. Text helpers return an empty string for missing fields.
+
+## Alpha limits
+
+One blocking session per login. The client identifies, schedules heartbeats, tracks sequence numbers and checks acknowledgements. A disconnect, invalid session or missed acknowledgement ends the session. Automatic resume, retries, rate-limit queues, sharding and deferred interaction responses are pending. REST actions run synchronously. Use small test servers and keep handlers short.
+
+The [Blood toolchain and TLS library](https://github.com/anomalyco/blood/blob/dev/.github/SECURITY.md) are pre-alpha and unaudited. Use a dedicated test bot. Live Gateway Hello verified on Windows. Authenticated operations tested with fixtures and HTTP stubs only.
+
+[Discord Gateway](https://docs.discord.com/developers/events/gateway) · [Interaction responses](https://docs.discord.com/developers/interactions/receiving-and-responding) · [MIT](LICENSE)
