@@ -1,6 +1,6 @@
 # discord.blood
 
-Build Discord bots in Blood. Alpha 7 adds a queued audio player, Opus encoding and encrypted UDP playback in the optional [voice package](voice/README.md). The core package is 100% Blood and builds without Rust. The client uses Blood’s native WebSocket and HTTPS libraries. No Node.js, npm, public web server or tunnel is required.
+Build Discord bots in Blood. Alpha 8 adds MP3 playback, direct HTTP(S) audio streaming and opt-in per-speaker audio receive in the optional [voice package](voice/README.md). The core package is 100% Blood and builds without Rust. The client uses Blood’s native WebSocket and HTTPS libraries. No Node.js, npm, public web server or tunnel is required.
 
 ```blood
 fn command(event: discord.Event) -> discord.Action {
@@ -33,7 +33,7 @@ See the [complete bot](example/main.blood) for service requirements, environment
 | Target | Requirements | Example |
 | --- | --- | --- |
 | Core bot, REST, commands and Stage signaling | Blood and its native toolchain | `blood build ping.main -o bot.exe` |
-| Experimental voice and audio playback | Blood, Rust/Cargo and CMake for Davey and libopus | `./voice/build.ps1` on Windows |
+| Experimental voice playback and receive | Blood, Rust/Cargo and CMake for Davey and libopus | `./voice/build.ps1` on Windows |
 
 Both packages ship from this repo. The voice demo stays muted unless you opt into playback. Run `./voice_bot.exe check clip.wav` offline, then `./voice_bot.exe play clip.wav` with your test bot configured. See the [voice quickstart](voice/README.md).
 
@@ -69,7 +69,7 @@ Package {
     name: "ping"
     entry: "ping.main"
     deps: [
-        Dep { name: "discord", source: .Git { url: "https://github.com/60000isk/discord.blood.git", tag: "v1.0.0-alpha.7" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "discord", source: .Git { url: "https://github.com/60000isk/discord.blood.git", tag: "v1.0.0-alpha.8" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     grants: [
         Grant { via: ["discord", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

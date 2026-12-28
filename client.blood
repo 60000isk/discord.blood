@@ -1,10 +1,11 @@
 namespace discord
 
 @derive(Copy, std.Eq)
-pub enum EventType { Ready, Resumed, MessageCreate, MessageUpdate, MessageDelete, ReactionAdd, ReactionRemove, InteractionCreate, VoiceStateUpdate, StageConnected, StageDisconnected, VoiceConnected, VoiceDisconnected, DaveReady, AudioPlaying, AudioPaused, AudioIdle }
+pub enum EventType { Ready, Resumed, MessageCreate, MessageUpdate, MessageDelete, ReactionAdd, ReactionRemove, InteractionCreate, VoiceStateUpdate, StageConnected, StageDisconnected, VoiceConnected, VoiceDisconnected, DaveReady, AudioPlaying, AudioPaused, AudioIdle, AudioReceived, AudioError }
 
 pub struct Event {
     kind: EventType,
+    audio: Vec<u8> = [],
     data: std.json.Value,
 }
 
@@ -47,6 +48,7 @@ pub struct VoiceTarget { guild: str, channel: str }
 
 pub struct Client {
     playback: bool = false,
+    receive_audio: bool = false,
     voice: Option<VoiceTarget> = .None,
     stage: Option<StageTarget> = .None,
     intents: u64,

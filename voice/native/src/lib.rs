@@ -1,5 +1,7 @@
 //! Small C ABI around Davey. Sessions stay on the synchronous Blood voice loop's thread.
 mod audio;
+mod receive;
+mod source;
 use davey::{DaveSession, ProposalsOperationType, DAVE_PROTOCOL_VERSION};
 use std::{
     cell::RefCell,
@@ -58,13 +60,14 @@ impl Session {
     fn step(&mut self, op: u32, data: &[u8]) -> Option<Vec<u8>> {
         let d = &mut self.dave;
         match op {
-            100..=107 => return self.player.command(d, op, data),
+            100..=110 => return self.player.command(d, op, data),
             11 | 13 => {
                 let user = u64::from_be_bytes(data.try_into().ok()?);
                 if op == 11 {
                     self.peers.insert(user);
                 } else if user != d.user_id() {
                     self.peers.remove(&user);
+                    self.player.receiver.remove(user);
                 }
             }
             21 | 22 => {
@@ -328,6 +331,9 @@ mod interop {
         info[..4].copy_from_slice(&987u32.to_be_bytes());
         getrandom::fill(&mut info[4..]).unwrap();
         packet(a, 100, &info);
+        packet(b, 100, &info);
+        let mut mapping = info[..4].to_vec();
+        mapping.extend(100u64.to_be_bytes());
         packet(a, 101, &wav(1, 48000, 1920));
         packet(a, 101, &wav(2, 48000, 400));
         packet(a, 107, &[80]);
@@ -335,7 +341,7 @@ mod interop {
         assert!(packet(a, 102, &[]).is_empty());
         packet(a, 104, &[]);
         let transport = XChaCha20Poly1305::new_from_slice(&info[4..]).unwrap();
-        let mut decoder = opus::Decoder::new(48000, opus::Channels::Stereo).unwrap();
+
         let sockets = std::env::var_os("DISCORD_TEST_LOOPBACK").map(|_| {
             let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
             let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -375,23 +381,44 @@ mod interop {
                     },
                 )
                 .unwrap();
-            let encoded = SESSIONS.with(|sessions| {
-                sessions
-                    .borrow_mut()
-                    .get_mut(&b)
-                    .unwrap()
-                    .dave
-                    .decrypt(100, davey::MediaType::AUDIO, &sealed)
-                    .unwrap()
-            });
             if index >= 3 {
-                assert_eq!(encoded, [0xf8, 0xff, 0xfe]);
+                assert_eq!(sealed, [0xf8, 0xff, 0xfe]);
             }
-            let mut decoded = [0i16; 1920];
-            assert_eq!(decoder.decode(&encoded, &mut decoded, false).unwrap(), 960);
             if index == 0 {
-                assert!(decoded.iter().any(|s| *s != 0));
+                assert!(packet(b, 110, &data).is_empty());
+                packet(b, 109, &mapping);
+                let mut damaged = data.clone();
+                damaged[12] ^= 1;
+                assert!(packet(b, 110, &damaged).is_empty());
             }
+            if index == 1 {
+                // One encrypted extension word and four bytes of RTP padding.
+                data.truncate(12);
+                data[0] |= 0x30;
+                data.extend([0xbe, 0xde, 0, 1]);
+                let mut plain = vec![0x10, 0x80, 0, 0];
+                plain.extend(sealed);
+                plain.extend([0, 0, 0, 4]);
+                nonce[0] = 1;
+                let encrypted = transport
+                    .encrypt(
+                        &nonce,
+                        Payload {
+                            msg: &plain,
+                            aad: &data,
+                        },
+                    )
+                    .unwrap();
+                data.extend(encrypted);
+                data.extend(&nonce[..4]);
+            }
+            let decoded = packet(b, 110, &data);
+            assert_eq!(&decoded[..8], &100u64.to_be_bytes());
+            assert_eq!(decoded.len(), 3848);
+            if index == 0 {
+                assert!(decoded[8..].iter().any(|s| *s != 0));
+            }
+            assert!(packet(b, 110, &data).is_empty());
         }
         assert!(packet(a, 102, &[]).is_empty());
         packet(a, 101, &wav(1, 48000, 960));

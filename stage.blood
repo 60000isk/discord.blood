@@ -77,7 +77,7 @@ fn stage_frame(mut clock: VoiceClock, text: str)
     .None
 }
 
-// Receive audio is disabled. Playback requires an opt-in encrypted session.
+// Playback and receive are independent opt-ins on encrypted sessions.
 fn listen_stage(mut conn: http.WsConn, mut state: Session, c: Client, token: str, jitter: u64)
     needs { Dave, http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
     fails { Error } {
@@ -114,7 +114,21 @@ fn listen_stage(mut conn: http.WsConn, mut state: Session, c: Client, token: str
                 state.limits = limits
             }
         }
-        let tick: u64 = if state.voice.playback { 3000000 } else { 10000000 }
+        if state.voice.receive_audio && clock.connected && clock.active {
+            let buf = std.bytes.Bytes.new()
+            let count: u64 = 0
+            while count < 16 {
+                count += 1
+                buf.clear()
+                let datagram = std.sys.Net.recv_from(fd, mut buf, 4096) ?? break
+                if datagram.addr != media.remote { continue }
+                let frame = Dave.step(handle, 110, buf.view_of())?
+                if received_event(state.voice, frame) is .Some(audio) {
+                    run_actions(mut state.limits, c, audio, token, state.cache) ?? ()
+                }
+            }
+        }
+        let tick: u64 = if state.voice.playback || state.voice.receive_audio { 3000000 } else { 10000000 }
         let item = try { socket.next_event(std.sys.Clock.now() + tick)? } catch {
             http.WsConnError.Transport(http.FetchError.Timeout {}) => .None,
             _ => fail Error.Transport,
@@ -137,7 +151,8 @@ fn listen_stage(mut conn: http.WsConn, mut state: Session, c: Client, token: str
                     }
                     if clock.encrypted {
                         let packet = std.json.Value.parse(text) ?? fail Error.Gateway
-                        if state.voice.playback && !before && clock.connected {
+                        if state.voice.receive_audio { map_speaker(handle, packet)? }
+                        if (state.voice.playback || state.voice.receive_audio) && !before && clock.connected {
                             let config = transport_config(media.ssrc, packet)?
                             let _ = Dave.step(handle, 100, config.view_of())?
                             config.zeroize()

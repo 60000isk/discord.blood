@@ -4,6 +4,7 @@ namespace discord
 struct Voice {
     controls: Vec<AudioControl> = [],
     playback: bool = false,
+    receive_audio: bool = false,
     encrypted: bool = false,
     user: str = "",
     guild: str = "",
@@ -15,12 +16,13 @@ struct Voice {
     changed: bool = false,
 }
 
-fn stage_request(guild: str, channel: Option<str>, playback: bool = false) -> str fails { Error } {
+fn stage_request(guild: str, channel: Option<str>, playback: bool = false, receive_audio: bool = false) -> str fails { Error } {
     let _ = checked(guild)?
     if channel is .Some(id) { let _ = checked(id)? }
+    let deaf = std.json.encode(!receive_audio)
     let mute = std.json.encode(!playback)
     let target = std.json.encode(channel)
-    "{\"op\":4,\"d\":{\"guild_id\":\"$guild\",\"channel_id\":$target,\"self_mute\":$mute,\"self_deaf\":true}}"
+    "{\"op\":4,\"d\":{\"guild_id\":\"$guild\",\"channel_id\":$target,\"self_mute\":$mute,\"self_deaf\":$deaf}}"
 }
 
 fn stage_channel(data: std.json.Value, guild: str, channel: str) -> bool {

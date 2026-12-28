@@ -2,6 +2,7 @@ namespace voice
 
 pub struct AudioPlayer {
     tracks: Vec<Vec<u8>> = [],
+    remote: Vec<bool> = [],
     size: u64 = 0,
     volume: u8 = 100,
     paused: bool = false,
@@ -9,18 +10,27 @@ pub struct AudioPlayer {
 
 pub fn AudioPlayer.new() -> AudioPlayer { AudioPlayer {} }
 
-pub fn AudioPlayer.enqueue(mut p: AudioPlayer, move wav: Vec<u8>) fails { discord.Error } {
-    if wav.len() < 44 || p.size + wav.len() > 67108864 || p.tracks.len() >= 32 {
+pub fn AudioPlayer.enqueue(mut p: AudioPlayer, move audio: Vec<u8>) fails { discord.Error } {
+    if audio.len() < 44 || p.size + audio.len() > 67108864 || p.tracks.len() >= 32 {
         fail discord.Error.Config
     }
-    p.size += wav.len()
-    p.tracks.push(move wav)
+    p.size += audio.len()
+    p.tracks.push(move audio)
+    p.remote.push(false)
 }
 
-pub fn AudioPlayer.play(mut p: AudioPlayer, move wav: Vec<u8>) fails { discord.Error } {
-    if wav.len() < 44 || wav.len() > 67108864 { fail discord.Error.Config }
+pub fn AudioPlayer.play(mut p: AudioPlayer, move audio: Vec<u8>) fails { discord.Error } {
+    if audio.len() < 44 || audio.len() > 67108864 { fail discord.Error.Config }
     p.stop()
-    p.enqueue(move wav)?
+    p.enqueue(move audio)?
+}
+
+pub fn AudioPlayer.enqueue_url(mut p: AudioPlayer, url: str) fails { discord.Error } {
+    let bytes = std.bytes.of_str(url)
+    if !url.starts_with("https://") && !url.starts_with("http://") { fail discord.Error.Config }
+    if bytes.len() > 4096 || p.tracks.len() >= 32 { fail discord.Error.Config }
+    p.tracks.push(move bytes)
+    p.remote.push(true)
 }
 
 pub fn AudioPlayer.set_volume(mut p: AudioPlayer, percent: u8) fails { discord.Error } {
@@ -33,13 +43,17 @@ pub fn AudioPlayer.resume(mut p: AudioPlayer) { p.paused = false }
 
 pub fn AudioPlayer.stop(mut p: AudioPlayer) {
     p.tracks.clear()
+    p.remote.clear()
     p.size = 0
     p.paused = false
 }
 
 fn prepare(handle: u64, player: AudioPlayer) needs { discord.Dave } fails { discord.Error } {
+    let i: u64 = 0
     for track in player.tracks {
-        let _ = discord.Dave.step(handle, 101, track.view_of())?
+        let op: u32 = if player.remote[i] { 108 } else { 101 }
+        let _ = discord.Dave.step(handle, op, track.view_of())?
+        i += 1
     }
     let _ = discord.Dave.step(handle, 107, [player.volume])?
     if player.paused { let _ = discord.Dave.step(handle, 103, [])? }

@@ -2,8 +2,14 @@ namespace voice
 
 fn status(event: discord.Event) -> discord.Action {
     match event.kind {
-        .VoiceConnected => .Log("Voice transport connected (receive disabled)"),
+        .VoiceConnected => .Log("Voice transport connected"),
         .DaveReady => .Log("Davey confirmed an active encryption key"),
+        .AudioError => .Log("Could not play audio source, skipping"),
+        .AudioReceived => {
+            let user = event.text("user_id")
+            let size = event.audio.len()
+            .Log("Received $size PCM bytes from $user")
+        },
         .AudioPlaying => .Log("Audio playing"),
         .AudioPaused => .Log("Audio paused"),
         .AudioIdle => .Log("Playback finished"),
@@ -16,8 +22,12 @@ fn load_queue() -> AudioPlayer needs { std.sys.Fs, std.sys.Env } fails { discord
     let player = AudioPlayer.new()
     let i: u64 = 1
     while std.sys.Env.arg(i) is .Some(path) {
-        let bytes = std.sys.Fs.read(path)?
-        player.enqueue(move bytes)?
+        if path.starts_with("https://") || path.starts_with("http://") {
+            player.enqueue_url(path)?
+        } else {
+            let bytes = std.sys.Fs.read(path)?
+            player.enqueue(move bytes)?
+        }
         i += 1
     }
     if player.tracks.is_empty() { fail discord.Error.Config }
@@ -40,11 +50,11 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sy
         if std.sys.Env.arg(1) is .Some(_) {
             let queue = load_queue()?
             provide { Native } { queue.validate()? }
-            std.sys.Stdio.write_out("WAV queue accepted by the audio driver\n")?
+            std.sys.Stdio.write_out("Audio queue accepted (URLs checked offline only)\n")?
         }
         return
     }
-    if !cmd.is_empty() && cmd != "play" { fail discord.Error.Config }
+    if !cmd.is_empty() && cmd != "play" && cmd != "listen" && cmd != "duplex" { fail discord.Error.Config }
     let guild = std.sys.Env.var_non_empty("DISCORD_GUILD_ID") ?? fail discord.Error.Config
     let channel = std.sys.Env.var_non_empty("DISCORD_VOICE_ID") ?? fail discord.Error.Config
     let token = std.sys.Env.var_non_empty("DISCORD_BOT_TOKEN") ?? fail discord.Error.Config
@@ -56,10 +66,17 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sy
     client.on(.AudioPlaying, status)
     client.on(.AudioPaused, status)
     client.on(.AudioIdle, status)
-    if cmd == "play" {
+    client.on(.AudioError, status)
+    if cmd == "listen" || cmd == "duplex" {
+        client.receive_audio = true
+        client.on(.AudioReceived, status)
+    }
+    if cmd == "play" || cmd == "duplex" {
         let player = load_queue()?
         provide { Native } { player.validate()? }
         provide { Native } { player.connect(client, token)? }
+    } else if cmd == "listen" {
+        provide { Native } { login(client, token)? }
     } else if std.sys.Env.var_non_empty("DISCORD_AUDIO_FILE") is .Some(path) {
         let player = AudioPlayer.new()
         let data = std.sys.Fs.read(path)?

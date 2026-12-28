@@ -61,6 +61,7 @@ fn media_tick(mut media: Media, handle: u64, mut socket: http.WsConn, fd: std.os
     let now = std.sys.Clock.now()
     if !advance_audio(mut media, now) { return .None }
     let bytes = Dave.step(handle, 102, [])?
+    if bytes.len() == 1 && bytes[0] == 1 { return .Some(.AudioError) }
     let on = !bytes.is_empty()
     let changed = media.speaking != on
     if changed {
@@ -75,4 +76,34 @@ fn media_tick(mut media: Media, handle: u64, mut socket: http.WsConn, fd: std.os
     if on { return .Some(.AudioPlaying) }
     if media.paused { return .Some(.AudioPaused) }
     .Some(.AudioIdle)
+}
+
+// Voice opcode 5 associates incoming RTP streams with Discord users.
+fn map_speaker(handle: u64, packet: std.json.Value) needs { Dave } fails { Error } {
+    let code = packet.get("op") ?? return
+    if code.as_u64() != .Some(5) { return }
+    let data = packet.get("d") ?? return
+    let id = std.num.parse_u64(string_field(data, "user_id")) ?? return
+    let source = data.get("ssrc") ?? return
+    let ssrc = source.as_u64() ?? return
+    if id == 0 || ssrc > 4294967295 { return }
+    let input = std.bytes.Bytes.new()
+    input.push_u32_be(ssrc.to_u32())
+    input.push_u64_be(id)
+    let _ = Dave.step(handle, 109, input.view_of())?
+}
+
+fn received_event(v: Voice, frame: Vec<u8>) -> Option<Event> {
+    if frame.len() <= 8 || frame.len() % 4 != 0 { return .None }
+    let user: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        user = user * 256 + frame[i].to_u64()
+        i += 1
+    }
+    if user == 0 { return .None }
+    let guild = v.guild
+    let channel = v.channel
+    let data = std.json.Value.parse("{\"guild_id\":\"$guild\",\"channel_id\":\"$channel\",\"user_id\":\"$user\"}") ?? return .None
+    .Some(Event { kind: .AudioReceived, data, audio: frame.slice(8, frame.len()) })
 }

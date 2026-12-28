@@ -109,7 +109,7 @@ fn read_step(mut conn: http.WsConn, mut state: Session, token: str, intents: u64
     let now = std.sys.Clock.now()
     if now >= state.deadline && state.interval == 0 { fail Error.Transport }
     if now >= state.deadline { return heartbeat(mut state, now, true)? }
-    let tick: u64 = if state.voice.playback { 3000000 } else { 200000000 }
+    let tick: u64 = if state.voice.playback || state.voice.receive_audio { 3000000 } else { 200000000 }
     let deadline = if slice && state.deadline > now + tick { now + tick } else { state.deadline }
     let result = try { conn.next_event(deadline)? } catch {
         http.WsConnError.Transport(http.FetchError.Timeout {}) => {
@@ -281,11 +281,13 @@ fn request_join(mut conn: http.WsConn, mut state: Session, c: Client, token: str
     let expected: u64 = if encrypted { 2 } else { 13 }
     if !channel_matches(info, target.guild, target.channel, expected) { fail Error.Config }
     let playback = encrypted && c.playback
-    let payload = stage_request(target.guild, .Some(target.channel.clone()), playback)?
+    let receive = encrypted && c.receive_audio
+    let payload = stage_request(target.guild, .Some(target.channel.clone()), playback, receive)?
     conn.send_text(payload, std.sys.Clock.now() + 5000000000) ?? fail Error.Reconnect
     state.voice.guild = target.guild.clone()
     state.voice.channel = target.channel.clone()
     state.voice.playback = playback
+    state.voice.receive_audio = receive
     state.voice.encrypted = encrypted
     state.voice.expires = std.sys.Clock.now() + 15000000000
 }

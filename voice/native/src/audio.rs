@@ -7,17 +7,23 @@ use hound::{SampleFormat, WavReader};
 use opus::{Application, Channels, Encoder};
 use std::{collections::VecDeque, io::Cursor};
 
-const FRAME: usize = 960;
+pub(crate) const FRAME: usize = 960;
 const SILENCE: &[u8] = &[0xf8, 0xff, 0xfe];
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 
+use super::source::{State, Stream};
+enum Source {
+    Wav(WavReader<Cursor<Vec<u8>>>),
+    Stream(Stream),
+}
 struct Track {
-    wav: WavReader<Cursor<Vec<u8>>>,
+    source: Source,
     size: usize,
 }
 
 #[derive(Default)]
 pub(crate) struct Player {
+    pub receiver: super::receive::Receiver,
     queue: VecDeque<Track>,
     transport: Option<Transport>,
     paused: bool,
@@ -88,6 +94,13 @@ impl Player {
         {
             return None;
         }
+        if !data.starts_with(b"RIFF") {
+            self.queue.push_back(Track {
+                source: Source::Stream(Stream::mp3(data)?),
+                size,
+            });
+            return Some(());
+        }
         let wav = WavReader::new(Cursor::new(data.to_vec())).ok()?;
         let spec = wav.spec();
         if spec.sample_rate != 48000
@@ -99,7 +112,10 @@ impl Player {
         {
             return None;
         }
-        self.queue.push_back(Track { wav, size });
+        self.queue.push_back(Track {
+            source: Source::Wav(wav),
+            size,
+        });
         Some(())
     }
 
@@ -110,8 +126,11 @@ impl Player {
             let Some(track) = self.queue.front_mut() else {
                 break;
             };
-            let stereo = track.wav.spec().channels == 2;
-            let mut samples = track.wav.samples::<i16>();
+            let Source::Wav(wav) = &mut track.source else {
+                break;
+            };
+            let stereo = wav.spec().channels == 2;
+            let mut samples = wav.samples::<i16>();
             let a = samples.next()?.ok()?;
             let b = if stereo { samples.next()?.ok()? } else { a };
             pair[0] = (i32::from(a) * volume / 100) as i16;
@@ -127,14 +146,48 @@ impl Player {
         if !dave.can_encrypt() {
             return None;
         }
-        let frame = if self.paused || self.queue.is_empty() {
+        let mut block = None;
+        let mut buffering = false;
+        if !self.paused {
+            while let Some(Track {
+                source: Source::Stream(stream),
+                ..
+            }) = self.queue.front_mut()
+            {
+                match stream.poll() {
+                    State::Waiting => {
+                        buffering = true;
+                        break;
+                    }
+                    State::End => {
+                        self.queue.pop_front();
+                    }
+                    State::Failed => {
+                        self.queue.pop_front();
+                        return Some(vec![1]);
+                    }
+                    State::Data(mut samples) => {
+                        let level = i32::from(self.volume.unwrap_or(100));
+                        for sample in samples.iter_mut() {
+                            *sample = (i32::from(*sample) * level / 100) as i16;
+                        }
+                        block = Some(samples);
+                        break;
+                    }
+                }
+            }
+        }
+        let frame = if self.paused || buffering || self.queue.is_empty() {
             if self.tail == 0 {
                 return Some(Vec::new());
             }
             self.tail -= 1;
             SILENCE.to_vec()
         } else {
-            let pcm = self.pcm()?;
+            let pcm = match block {
+                Some(data) => *data,
+                None => self.pcm()?,
+            };
             self.tail = 5;
             self.transport
                 .as_mut()?
@@ -161,7 +214,22 @@ impl Player {
             105 => {
                 self.queue.pop_front();
             }
-            106 => self.queue.clear(),
+            106 => {
+                self.queue.clear();
+                self.paused = false;
+            }
+            108 if self.queue.len() < 32 => self.queue.push_back(Track {
+                source: Source::Stream(Stream::url(data)?),
+                size: 0,
+            }),
+            109 => self.receiver.map(data)?,
+            110 => {
+                return Some(
+                    self.receiver
+                        .decode(dave, &self.transport.as_ref()?.cipher, data)
+                        .unwrap_or_default(),
+                )
+            }
             107 if data.len() == 1 && data[0] <= 100 => self.volume = Some(data[0]),
             _ => return None,
         }

@@ -13,11 +13,23 @@ test "media clock paces frames without bursts after a slow callback" {
 test "only explicit playback requests unmute and receive stays disabled" {
     let normal = std.json.Value.parse(stage_request("10", .Some("11"))?)?.get("d")?
     let audio = std.json.Value.parse(stage_request("10", .Some("11"), true)?)?.get("d")?
+    let listen = std.json.Value.parse(stage_request("10", .Some("11"), false, true)?)?.get("d")?
+    assert listen.get("self_deaf")?.as_bool() == .Some(false)
+    assert listen.get("self_mute")?.as_bool() == .Some(true)
     assert normal.get("self_mute")?.as_bool() == .Some(true)
     assert audio.get("self_mute")?.as_bool() == .Some(false)
     assert audio.get("self_deaf")?.as_bool() == .Some(true)
     assert speaking_packet(25, true) == "{\"op\":5,\"d\":{\"speaking\":1,\"delay\":0,\"ssrc\":25}}"
     assert speaking_packet(25, false).contains("\"speaking\":0")
+}
+
+test "receive event preserves speaker and exact PCM bytes" {
+    let v = Voice { guild: "45", channel: "56" }
+    let event = received_event(v, [0,0,0,0,0,0,1,2,1,2,3,4]) ?? fail Error.Config
+    assert event.kind == .AudioReceived && event.text("user_id") == "258"
+    assert event.audio == [1,2,3,4]
+    assert event.text("channel_id") == "56"
+    assert received_event(v, [0,0,0,0,0,0,1,2,1]) is .None
 }
 
 test "transport requires exactly 32 key bytes and prefixes the SSRC" {
