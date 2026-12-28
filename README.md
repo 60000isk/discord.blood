@@ -16,7 +16,7 @@ fn route(cmd: discord.Command) -> discord.Reply {
 From an existing Blood project, run
 
 ```sh
-blood pkg add github:loserxxxxx/discord.blood@v1.0.0-alpha.1
+blood pkg add github:loserxxxxx/discord.blood@v1.0.0-alpha.1 --name discord
 ```
 
 The library itself has no third-party dependencies. See [the example](example/main.blood) for an entry point and [the tests](interaction_tests.blood) for payloads.
