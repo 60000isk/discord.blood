@@ -3,6 +3,7 @@ namespace discord
 struct Session {
     id: str = "",
     endpoint: str = "wss://gateway.discord.gg",
+    cache: Cache = Cache {},
     limits: Limits = Limits {},
     attempts: u64 = 0,
     interval: u64 = 0,
@@ -62,6 +63,7 @@ fn receive(mut state: Session, body: str, token: str, intents: u64, now: u64, ji
     let name = packet.get("t") ?? fail Error.Gateway
     let kind = name.as_str() ?? fail Error.Gateway
     let data = packet.get("d") ?? fail Error.Gateway
+    state.cache.apply(kind, data)
     if kind == "READY" {
         state.attempts = 0
         if data.get_view("session_id") is .Some(id) { state.id = id.as_str() ?? "" }
@@ -184,7 +186,7 @@ fn connect(c: Client, token: str, mut state: Session, jitter: u64)
                     .Skip => (),
                     .Send(text) => { conn.send_text(text, std.sys.Clock.now() + 5000000000) ?? fail Error.Transport },
                     .Dispatch(event) => {
-                        try { run_actions(mut state.limits, c, event, token)? } catch {
+                        try { run_actions(mut state.limits, c, event, token, state.cache)? } catch {
                             Error.BadReply => { std.sys.Stdio.write_out("Invalid Discord reply payload\n") ?? () },
                             Error.Status(status) => { std.sys.Stdio.write_out("Discord REST returned HTTP $status\n") ?? () },
                             Error.Transport => { std.sys.Stdio.write_out("Discord REST transport error\n") ?? () },

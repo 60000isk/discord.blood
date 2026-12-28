@@ -30,9 +30,18 @@ fn rich_fields(reply: Reply) -> str {
         let json = std.json.encode(reply.embeds)
         ",\"embeds\":$json"
     }
-    if reply.buttons.is_empty() { return embeds }
-    let buttons = std.json.encode(reply.buttons)
-    "$embeds,\"components\":[{\"type\":1,\"components\":$buttons}]"
+    let rows = ""
+    if !reply.buttons.is_empty() {
+        let buttons = std.json.encode(reply.buttons)
+        rows = "{\"type\":1,\"components\":$buttons}"
+    }
+    for menu in reply.menus {
+        if !rows.is_empty() { rows = "$rows," }
+        let item = std.json.encode(menu)
+        rows = "$rows{\"type\":1,\"components\":[$item]}"
+    }
+    if rows.is_empty() { return embeds }
+    "$embeds,\"components\":[$rows]"
 }
 
 pub fn Event.custom_id(e: Event) -> str {
@@ -71,6 +80,8 @@ struct Argument {
     name: str,
     description: str,
     required: bool,
+    @std.Json(omit_empty: true)
+    autocomplete: Option<bool> = .None,
 }
 
 @derive(std.Json)
@@ -88,6 +99,16 @@ pub fn CommandBuilder.new(name: str, description: str) -> CommandBuilder {
 
 pub fn CommandBuilder.add(mut b: CommandBuilder, option: OptionType, name: str, description: str, required: bool)
     fails { Error } {
+    add_argument(mut b, option, name, description, required, false)?
+}
+
+pub fn CommandBuilder.add_autocomplete(mut b: CommandBuilder, name: str, description: str, required: bool)
+    fails { Error } {
+    add_argument(mut b, .Text, name, description, required, true)?
+}
+
+priv fn add_argument(mut b: CommandBuilder, option: OptionType, name: str, description: str, required: bool, autocomplete: bool)
+    fails { Error } {
     if b.options.len() >= 25 || !valid_name(name) || description.is_empty() || description.len() > 100 {
         fail Error.Config
     }
@@ -97,7 +118,7 @@ pub fn CommandBuilder.add(mut b: CommandBuilder, option: OptionType, name: str, 
     let kind: u64 = match option {
         .Text => 3, .Integer => 4, .Boolean => 5, .User => 6, .Channel => 7, .Role => 8,
     }
-    b.options.push(Argument { kind, name: name.clone(), description: description.clone(), required })
+    b.options.push(Argument { kind, name: name.clone(), description: description.clone(), required, autocomplete: if autocomplete { .Some(true) } else { .None } })
 }
 
 fn valid_name(name: str) -> bool {
@@ -115,7 +136,8 @@ pub fn CommandBuilder.build(b: CommandBuilder) -> str fails { Error } {
 
 
 pub fn Reply.valid(r: Reply) -> bool {
-    if r.content.is_empty() && r.embeds.is_empty() && r.buttons.is_empty() { return false }
+    if !menus_valid(r) { return false }
+    if r.menus.is_empty() && r.content.is_empty() && r.embeds.is_empty() && r.buttons.is_empty() { return false }
     if r.content.len() > 2000 || r.buttons.len() > 5 || r.embeds.len() > 10 { return false }
     let total: u64 = 0
     for embed in r.embeds {

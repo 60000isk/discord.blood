@@ -1,0 +1,65 @@
+namespace discord
+
+fn fixture(mut cache: Cache) fails { std.json.Bad } {
+    let guild = std.json.Value.parse("{\"id\":\"1\",\"name\":\"Home\",\"channels\":[{\"id\":\"2\",\"name\":\"general\"}],\"members\":[{\"user\":{\"id\":\"3\",\"username\":\"alex\"},\"nick\":\"Al\"}]}")?
+    cache.apply("GUILD_CREATE", guild)
+}
+
+fn lookup_test(e: Event, cache: Cache) -> Action {
+    if cache.channel(e.text("channel_id")) is .Some(channel) {
+        return .Log(channel.name)
+    }
+    .Ignore
+}
+
+test "guild snapshot populates caches before a cached listener" {
+    let cache = Cache {}
+    fixture(mut cache)?
+    if cache.guild("1") is .Some(g) { assert g.name == "Home" } else { assert false }
+    if cache.member("1", "3") is .Some(m) { assert m.nick == "Al" } else { assert false }
+    let c = Client.new(1)
+    c.on_cached(.MessageCreate, lookup_test)
+    let event = Event { kind: .MessageCreate, data: std.json.Value.parse("{\"channel_id\":\"2\"}")? }
+    assert c.emit_cached(event, cache)[0] is .Log("general")
+}
+
+test "guild eviction removes only its own channels and members" {
+    let cache = Cache {}
+    fixture(mut cache)?
+    cache.apply("GUILD_MEMBER_ADD", std.json.Value.parse("{\"guild_id\":\"10\",\"user\":{\"id\":\"3\",\"username\":\"alex\"}}")?)
+    cache.apply("GUILD_DELETE", std.json.Value.parse("{\"id\":\"1\"}")?)
+    assert cache.guild("1") is .None
+    assert cache.channel("2") is .None
+    assert cache.member("1", "3") is .None
+    assert cache.member("10", "3") is .Some(_)
+}
+
+test "cache tracks updates removals and member chunks" {
+    let cache = Cache {}
+    fixture(mut cache)?
+    cache.apply("CHANNEL_UPDATE", std.json.Value.parse("{\"id\":\"2\",\"guild_id\":\"1\",\"name\":\"new\"}")?)
+    if cache.channel("2") is .Some(ch) { assert ch.name == "new" } else { assert false }
+    cache.apply("CHANNEL_DELETE", std.json.Value.parse("{\"id\":\"2\"}")?)
+    assert cache.channel("2") is .None
+    cache.apply("GUILD_MEMBERS_CHUNK", std.json.Value.parse("{\"guild_id\":\"1\",\"members\":[{\"user\":{\"id\":\"4\",\"username\":\"max\"}}]}")?)
+    assert cache.member("1", "4") is .Some(_)
+    cache.apply("GUILD_MEMBER_REMOVE", std.json.Value.parse("{\"guild_id\":\"1\",\"user\":{\"id\":\"4\"}}")?)
+    assert cache.member("1", "4") is .None
+}
+
+test "resumed keeps gateway state while a fresh ready clears stale entries" {
+    let state = Session { interval: 1000 }
+    let packet = "{\"op\":0,\"s\":1,\"t\":\"GUILD_CREATE\",\"d\":{\"id\":\"1\",\"name\":\"Home\"}}"
+    let _ = receive(mut state, packet, "", 1, 0, 0)?
+    let _ = receive(mut state, "{\"op\":0,\"s\":2,\"t\":\"RESUMED\",\"d\":{}}", "", 1, 0, 0)?
+    assert state.cache.guild("1") is .Some(_)
+    let _ = receive(mut state, "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{}}", "", 1, 0, 0)?
+    assert state.cache.guild("1") is .None
+}
+
+test "interaction adds the invoking member without caching the interaction" {
+    let cache = Cache {}
+    cache.apply("INTERACTION_CREATE", std.json.Value.parse("{\"guild_id\":\"1\",\"member\":{\"user\":{\"id\":\"5\",\"username\":\"Ada\"}}}")?)
+    if cache.member("1", "5") is .Some(user) { assert user.username == "Ada" }
+    else { assert false }
+}

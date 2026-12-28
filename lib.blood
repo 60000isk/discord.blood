@@ -1,6 +1,6 @@
 namespace discord
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 struct Envelope {
     @std.Json(rename: "type")
     kind: u64,
@@ -20,15 +20,22 @@ pub struct Command {
 pub struct Reply {
     content: str = "",
     embeds: Vec<Embed> = [],
+    menus: Vec<SelectMenu> = [],
     buttons: Vec<Button> = [],
     ephemeral: bool = false,
 }
 
 pub fn message(reply: Reply) -> str {
+    let data = reply_data(reply, true)
+    "{\"type\":4,\"data\":$data}"
+}
+
+fn reply_data(reply: Reply, include_flags: bool) -> str {
     let flags: u64 = if reply.ephemeral { 64 } else { 0 }
     let text = std.json.encode(reply.content)
     let extra = rich_fields(reply)
-    "{\"type\":4,\"data\":{\"content\":$text,\"flags\":$flags,\"allowed_mentions\":{\"parse\":[]}$extra}}"
+    let visibility = if include_flags { ",\"flags\":$flags" } else { "" }
+    "{\"content\":$text$visibility,\"allowed_mentions\":{\"parse\":[]}$extra}"
 }
 
 // Accept only authenticated Discord interaction bodies.

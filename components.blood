@@ -1,0 +1,151 @@
+namespace discord
+
+@derive(std.Json)
+pub struct SelectOption { label: str, value: str }
+
+@derive(std.Json)
+pub struct SelectMenu {
+    @std.Json(rename: "type")
+    kind: u64 = 3,
+    custom_id: str,
+    placeholder: str = "Choose an option",
+    min_values: u64 = 1,
+    max_values: u64 = 1,
+    @std.Json(omit_empty: true)
+    options: Vec<SelectOption> = [],
+}
+
+@derive(Copy)
+pub enum Picker { User, Role, Mentionable, Channel }
+
+pub fn SelectMenu.picker(kind: Picker, id: str, placeholder: str) -> SelectMenu {
+    let code: u64 = match kind {
+        .User => 5, .Role => 6, .Mentionable => 7, .Channel => 8,
+    }
+    SelectMenu { kind: code, custom_id: id.clone(), placeholder: placeholder.clone() }
+}
+
+fn fits(s: str, maximum: u64) -> bool { !s.is_empty() && s.len() <= maximum }
+
+fn menus_valid(r: Reply) -> bool {
+    if r.menus.len() > 5 || (r.menus.len() == 5 && !r.buttons.is_empty()) { return false }
+    for menu in r.menus {
+        if !fits(menu.custom_id, 100) || menu.placeholder.len() > 150 || menu.max_values == 0 ||
+            menu.max_values > 25 || menu.min_values > menu.max_values { return false }
+        if menu.kind == 3 {
+            if menu.options.len() > 25 || menu.max_values > menu.options.len() { return false }
+        } else if menu.kind < 5 || menu.kind > 8 || !menu.options.is_empty() { return false }
+        for button in r.buttons { if button.custom_id == menu.custom_id { return false } }
+        let ids: u64 = 0
+        for other in r.menus { if other.custom_id == menu.custom_id { ids += 1 } }
+        if ids > 1 { return false }
+        for option in menu.options {
+            if !fits(option.label, 100) || !fits(option.value, 100) { return false }
+            let count: u64 = 0
+            for other in menu.options { if other.value == option.value { count += 1 } }
+            if count > 1 { return false }
+        }
+    }
+    true
+}
+
+pub struct TextInput {
+    custom_id: str,
+    label: str,
+    paragraph: bool = false,
+    required: bool = true,
+}
+
+pub struct Modal {
+    custom_id: str,
+    title: str,
+    inputs: Vec<TextInput>,
+}
+
+pub fn Modal.callback(m: Modal) -> str fails { Error } {
+    if !fits(m.custom_id, 100) || !fits(m.title, 45) || m.inputs.is_empty() || m.inputs.len() > 5 {
+        fail Error.BadReply
+    }
+    let rows = ""
+    for input in m.inputs {
+        if !fits(input.custom_id, 100) || !fits(input.label, 45) { fail Error.BadReply }
+        let count: u64 = 0
+        for other in m.inputs { if input.custom_id == other.custom_id { count += 1 } }
+        if count > 1 { fail Error.BadReply }
+        let label = std.json.encode(input.label)
+        let key = std.json.encode(input.custom_id)
+        let style: u64 = if input.paragraph { 2 } else { 1 }
+        let required = std.json.encode(input.required)
+        if !rows.is_empty() { rows = "$rows," }
+        rows = "$rows{\"type\":18,\"label\":$label,\"component\":{\"type\":4,\"custom_id\":$key,\"style\":$style,\"required\":$required}}"
+    }
+    let id = std.json.encode(m.custom_id)
+    let title = std.json.encode(m.title)
+    "{\"type\":9,\"data\":{\"custom_id\":$id,\"title\":$title,\"components\":[$rows]}}"
+}
+
+@derive(std.Json)
+pub struct Choice { name: str, value: str }
+
+pub fn autocomplete(choices: Vec<Choice>) -> str fails { Error } {
+    if choices.len() > 25 { fail Error.BadReply }
+    for item in choices {
+        if !fits(item.name, 100) || !fits(item.value, 100) { fail Error.BadReply }
+    }
+    let values = std.json.encode(choices)
+    "{\"type\":8,\"data\":{\"choices\":$values}}"
+}
+
+fn string_field(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) { return v.as_str() ?? "" }
+    ""
+}
+
+pub fn Event.interaction_type(e: Event) -> u64 {
+    if e.data.get_view("type") is .Some(value) { return value.as_u64() ?? 0 }
+    0
+}
+
+pub fn Event.selected(e: Event) -> Vec<str> {
+    let values: Vec<str> = []
+    let data = e.data.get("data") ?? return values
+    let items = data.get("values") ?? return values
+    let i: u64 = 0
+    while i < items.len() {
+        if items.at_view(i) is .Some(v) {
+            if v.as_str() is .Some(text) { values.push(text) }
+        }
+        i += 1
+    }
+    values
+}
+
+pub fn Event.input(e: Event, id: str) -> Option<str> {
+    let data = e.data.get("data") ?? return .None
+    let rows = data.get("components") ?? return .None
+    let i: u64 = 0
+    while i < rows.len() {
+        let row = rows.at(i) ?? return .None
+        i += 1
+        let field = row.get("component") ?? continue
+        if string_field(field, "custom_id") == id {
+            let value = field.get("value") ?? return .None
+            return value.as_str()
+        }
+    }
+    .None
+}
+
+pub fn Event.focused(e: Event) -> str {
+    let data = e.data.get("data") ?? return ""
+    let options = data.get("options") ?? return ""
+    let i: u64 = 0
+    while i < options.len() {
+        let item = options.at(i) ?? return ""
+        i += 1
+        if item.get_view("focused") is .Some(flag) {
+            if flag.as_bool() ?? false { return string_field(item, "name") }
+        }
+    }
+    ""
+}

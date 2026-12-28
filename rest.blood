@@ -11,7 +11,7 @@ fn snowflake(id: str) -> bool {
     true
 }
 
-fn post(mut limits: Limits, path: str, body: str, token: str)
+fn post(mut limits: Limits, path: str, body: str, token: str, method: http.Method = .Post)
     needs { http.Client, std.sys.Clock } fails { Error } {
     let callback = token.is_empty()
     let end = std.sys.Clock.now() + 2500000000
@@ -28,7 +28,7 @@ fn post(mut limits: Limits, path: str, body: str, token: str)
         if remaining == 0 { fail Error.Status(429) }
         // Pace bot-authenticated requests separately from interaction callbacks.
         if !callback { limits.channel_until = now + 21000000 }
-        let response = request(path, body, token, remaining)?
+        let response = request(path, body, token, remaining, method)?
         let limited = observe(mut limits, response, callback, std.sys.Clock.now())
         if response.status == 429 && limited && retries < 2 {
             retries += 1
@@ -39,11 +39,11 @@ fn post(mut limits: Limits, path: str, body: str, token: str)
     }
 }
 
-fn request(path: str, body: str, token: str, remaining: u64) -> http.ClientResponse
+fn request(path: str, body: str, token: str, remaining: u64, method: http.Method) -> http.ClientResponse
     needs { http.Client } fails { Error } {
     let url = "https://discord.com/api/v10/$path"
-    let req = http.ClientRequest.post(url).with_json_body(body).with_timeout(http.ClientTimeout { total_ms: remaining })
-    let agent = req.with_header("User-Agent", "DiscordBot (https://github.com/loserxxxxx/discord.blood, 1.0.0-alpha.3)") ?? fail Error.Config
+    let req = http.ClientRequest.new(method, url).with_json_body(body).with_timeout(http.ClientTimeout { total_ms: remaining })
+    let agent = req.with_header("User-Agent", "DiscordBot (https://github.com/loserxxxxx/discord.blood, 1.0.0-alpha.4)") ?? fail Error.Config
     let request = if token.is_empty() { move agent } else {
         agent.with_header("Authorization", "Bot $token") ?? fail Error.Config
     }
@@ -65,25 +65,13 @@ pub fn register(token: str, target: Registration)
     }
 }
 
-fn run_actions(mut limits: Limits, c: Client, event: Event, token: str)
+fn run_actions(mut limits: Limits, c: Client, event: Event, token: str, cache: Cache = Cache {})
     needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let answered = false
-    for action in c.emit(event) {
+    for action in c.emit_cached(event, cache) {
         match action {
             .Ignore => (),
             .Log(line) => { std.sys.Stdio.write_out("$line\n") ?? () },
-            .Reply(reply) => {
-                if event.kind == .InteractionCreate && !answered {
-                    if !reply.valid() { fail Error.BadReply }
-                    let id = event.text("id")
-                    let key = event.text("token")
-                    if !snowflake(id) || key.is_empty() || key.contains("/") || key.contains("?") || key.contains("#") {
-                        fail Error.Gateway
-                    }
-                    post(mut limits, "interactions/$id/$key/callback", message(reply), "")?
-                    answered = true
-                }
-            },
             .Send(content) => {
                 if event.kind == .MessageCreate {
                     let channel = event.text("channel_id")
@@ -92,6 +80,49 @@ fn run_actions(mut limits: Limits, c: Client, event: Event, token: str)
                     post(mut limits, "channels/$channel/messages", "{\"content\":$text,\"allowed_mentions\":{\"parse\":[]}}", token)?
                 }
             },
+            _ => {
+                if event.kind == .InteractionCreate && !answered {
+                    respond(mut limits, event, action)?
+                    answered = true
+                }
+            },
         }
+    }
+}
+
+fn respond(mut limits: Limits, event: Event, action: Action)
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    let id = event.text("id")
+    let key = event.text("token")
+    if !snowflake(id) || key.is_empty() || key.contains("/") || key.contains("?") || key.contains("#") {
+        fail Error.BadReply
+    }
+    let path = "interactions/$id/$key/callback"
+    let kind = event.interaction_type()
+    if kind == 4 && !(action is .Choices(_)) { fail Error.BadReply }
+    match action {
+        .Reply(reply) => {
+            if !reply.valid() { fail Error.BadReply }
+            post(mut limits, path, message(reply), "")?
+        },
+        .Modal(modal) => {
+            if kind != 2 && kind != 3 { fail Error.BadReply }
+            post(mut limits, path, modal.callback()?, "")?
+        },
+        .Choices(items) => {
+            if kind != 4 { fail Error.BadReply }
+            post(mut limits, path, autocomplete(items)?, "")?
+        },
+        .Defer { ephemeral, finish } => {
+            let app = event.text("application_id")
+            if !snowflake(app) { fail Error.BadReply }
+            let flags: u64 = if ephemeral { 64 } else { 0 }
+            post(mut limits, path, "{\"type\":5,\"data\":{\"flags\":$flags}}", "")?
+            // Run the user's work only after Discord accepts the acknowledgement.
+            let reply = finish(event)
+            if !reply.valid() { fail Error.BadReply }
+            post(mut limits, "webhooks/$app/$key/messages/@original", reply_data(reply, false), "", .Patch)?
+        },
+        _ => fail Error.BadReply,
     }
 }

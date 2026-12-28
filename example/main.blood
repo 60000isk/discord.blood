@@ -4,7 +4,36 @@ fn ready(event: discord.Event) -> discord.Action {
     .Log("Connected to Discord")
 }
 
-fn command(event: discord.Event) -> discord.Action {
+fn finish(event: discord.Event) -> discord.Reply {
+    discord.Reply { content: "Deferred ping complete!" }
+}
+
+fn command(event: discord.Event, cache: discord.Cache) -> discord.Action {
+    if event.interaction_type() == 4 {
+        let items: Vec<discord.Choice> = []
+        let query = ""
+        if event.option(event.focused()) is .Some(v) { query = v.as_str() ?? "" }
+        for name in ["hello", "online", "testing"] {
+            if name.starts_with(query) { items.push(discord.Choice { name: name.clone(), value: name.clone() }) }
+        }
+        return .Choices(items)
+    }
+    if event.custom_id() == "ping:form" {
+        let note = event.input("note") ?? ""
+        if note.len() > 1900 {
+            return .Reply(discord.Reply { content: "Please use a shorter note.", ephemeral: true })
+        }
+        return .Reply(discord.Reply { content: "Your note: $note", ephemeral: true })
+    }
+    if event.custom_id() == "ping:actions" {
+        for value in event.selected() {
+            if value == "defer" { return .Defer { ephemeral: true, finish } }
+            if value == "write" {
+                let field = discord.TextInput { custom_id: "note", label: "Your note" }
+                return .Modal(discord.Modal { custom_id: "ping:form", title: "Write a note", inputs: [field] })
+            }
+        }
+    }
     if event.custom_id() == "ping:again" {
         return .Reply(discord.Reply { content: "Pong again!", ephemeral: true })
     }
@@ -13,8 +42,15 @@ fn command(event: discord.Event) -> discord.Action {
         if event.option("note") is .Some(value) { note = value.as_str() ?? "Gateway connected" }
         let embed = discord.Embed { title: "Pong!", description: note }
         embed.add_field(discord.Field { name: "Runtime", value: "Blood" })
+        if cache.guild(event.text("guild_id")) is .Some(guild) {
+            if !guild.name.is_empty() { embed.add_field(discord.Field { name: "Server", value: guild.name }) }
+        }
+        let menu = discord.SelectMenu { custom_id: "ping:actions", options: [
+            discord.SelectOption { label: "Write a note", value: "write" },
+            discord.SelectOption { label: "Deferred ping", value: "defer" },
+        ] }
         let button = discord.Button { custom_id: "ping:again", label: "Ping again" }
-        return .Reply(discord.Reply { embeds: [embed], buttons: [button] })
+        return .Reply(discord.Reply { embeds: [embed], buttons: [button], menus: [menu] })
     }
     .Ignore
 }
@@ -35,7 +71,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std
         let app = std.sys.Env.var_non_empty("DISCORD_APP_ID") ?? fail discord.Error.Config
         let guild = std.sys.Env.var_non_empty("DISCORD_GUILD_ID") ?? fail discord.Error.Config
         let builder = discord.CommandBuilder.new("ping", "Check the bot")
-        builder.add(.Text, "note", "Optional text for the embed", false)?
+        builder.add_autocomplete("note", "Optional text for the embed", false)?
         discord.register(token, discord.Registration {
             app, guild, definition: builder.build()?
         })?
@@ -47,7 +83,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std
     let client = discord.Client.new(intents)
     client.on(.Ready, ready)
     client.on(.Resumed, ready)
-    client.on(.InteractionCreate, command)
+    client.on_cached(.InteractionCreate, command)
     if messages { client.on(.MessageCreate, message) }
     client.login(token)?
 }

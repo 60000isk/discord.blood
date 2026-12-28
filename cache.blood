@@ -1,0 +1,102 @@
+namespace discord
+
+pub struct Guild { id: str, name: str }
+pub struct Channel { id: str, guild_id: str, name: str }
+pub struct Member { id: str, guild_id: str, username: str, nick: str }
+
+pub struct Cache {
+    guilds: Map<str, Guild> = Map.new(),
+    channels: Map<str, Channel> = Map.new(),
+    members: Map<str, Member> = Map.new(),
+}
+
+pub fn Cache.guild(c: Cache, id: str) -> Option<Guild> { c.guilds.lookup(id) }
+pub fn Cache.channel(c: Cache, id: str) -> Option<Channel> { c.channels.lookup(id) }
+pub fn Cache.member(c: Cache, guild: str, user: str) -> Option<Member> {
+    c.members.lookup("$guild/$user")
+}
+
+fn purge(mut c: Cache, guild: str) {
+    let _ = c.guilds.remove(guild)
+    for key in c.channels.keys() {
+        if c.channel(key) is .Some(ch) {
+            if ch.guild_id == guild { let _ = c.channels.remove(key) }
+        }
+    }
+    for key in c.members.keys() {
+        if key.starts_with("$guild/") { let _ = c.members.remove(key) }
+    }
+}
+
+fn save_channel(mut c: Cache, guild: str, data: std.json.Value) {
+    let id = string_field(data, "id")
+    if guild.is_empty() || id.is_empty() { return }
+    if c.channels.len() >= 10000 && c.channel(id) is .None { return }
+    c.channels.insert(id.clone(), Channel { id, guild_id: guild.clone(), name: string_field(data, "name") })
+}
+
+fn save_member(mut c: Cache, guild: str, data: std.json.Value, user: std.json.Value) {
+    let id = string_field(user, "id")
+    if guild.is_empty() || id.is_empty() { return }
+    if c.members.len() >= 50000 && c.member(guild, id) is .None { return }
+    c.members.insert("$guild/$id", Member {
+        id, guild_id: guild.clone(), username: string_field(user, "username"), nick: string_field(data, "nick")
+    })
+}
+
+fn populate(mut c: Cache, guild: str, data: std.json.Value, key: str) {
+    let items = data.get(key) ?? return
+    let i: u64 = 0
+    while i < items.len() {
+        let item = items.at(i) ?? return
+        i += 1
+        if key == "members" {
+            let user = item.get("user") ?? continue
+            save_member(mut c, guild, item, user)
+        } else {
+            save_channel(mut c, guild, item)
+        }
+    }
+}
+
+pub fn Cache.apply(mut c: Cache, kind: str, data: std.json.Value) {
+    if kind == "READY" {
+        c.guilds.clear()
+        c.channels.clear()
+        c.members.clear()
+        return
+    }
+    let id = string_field(data, "id")
+    let guild = string_field(data, "guild_id")
+    if kind == "GUILD_DELETE" {
+        purge(mut c, id)
+        return
+    }
+    if kind == "GUILD_CREATE" || kind == "GUILD_UPDATE" {
+        if id.is_empty() || (c.guilds.len() >= 2500 && c.guild(id) is .None) { return }
+        if kind == "GUILD_CREATE" && c.guild(id) is .Some(_) { purge(mut c, id) }
+        c.guilds.insert(id.clone(), Guild { id: id.clone(), name: string_field(data, "name") })
+        if kind == "GUILD_CREATE" {
+            populate(mut c, id, data, "channels")
+            populate(mut c, id, data, "threads")
+            populate(mut c, id, data, "members")
+        }
+    } else if kind == "CHANNEL_DELETE" || kind == "THREAD_DELETE" {
+        let _ = c.channels.remove(id)
+    } else if kind == "CHANNEL_CREATE" || kind == "CHANNEL_UPDATE" || kind == "THREAD_CREATE" || kind == "THREAD_UPDATE" {
+        save_channel(mut c, guild, data)
+    } else if kind == "GUILD_MEMBERS_CHUNK" {
+        populate(mut c, guild, data, "members")
+    } else if kind == "GUILD_MEMBER_ADD" || kind == "GUILD_MEMBER_UPDATE" {
+        let user = data.get("user") ?? return
+        save_member(mut c, guild, data, user)
+    } else if kind == "GUILD_MEMBER_REMOVE" {
+        let user = data.get("user") ?? return
+        let uid = string_field(user, "id")
+        let _ = c.members.remove("$guild/$uid")
+    } else if kind == "MESSAGE_CREATE" || kind == "INTERACTION_CREATE" {
+        let member = data.get("member") ?? return
+        let user = member.get("user") ?? data.get("author") ?? return
+        save_member(mut c, guild, member, user)
+    }
+}

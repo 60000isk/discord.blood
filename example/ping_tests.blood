@@ -1,0 +1,38 @@
+namespace ping
+
+fn interaction(payload: str) -> discord.Action fails { std.json.Bad } {
+    let event = discord.Event { kind: .InteractionCreate, data: std.json.Value.parse(payload)? }
+    let client = discord.Client.new(1)
+    client.on_cached(.InteractionCreate, command)
+    let actions = client.emit_cached(event, discord.Cache {})
+    actions[0].clone()
+}
+
+test "ping suggests matching notes then returns buttons and a menu" {
+    let result = interaction("{\"type\":4,\"data\":{\"name\":\"ping\",\"options\":[{\"name\":\"note\",\"focused\":true,\"value\":\"he\"}]}}")?
+    if result is .Choices(items) {
+        assert items.len() == 1
+        assert items[0].value == "hello"
+    } else { assert false }
+    let ping = interaction("{\"type\":2,\"data\":{\"name\":\"ping\"}}")?
+    if ping is .Reply(reply) {
+        assert reply.valid()
+        assert reply.menus.len() == 1
+        assert reply.buttons.len() == 1
+    } else { assert false }
+}
+
+test "ping menu opens the note form and routes its submission" {
+    let selected = interaction("{\"type\":3,\"data\":{\"custom_id\":\"ping:actions\",\"values\":[\"write\"]}}")?
+    if selected is .Modal(modal) {
+        assert modal.custom_id == "ping:form"
+        assert modal.inputs[0].custom_id == "note"
+    } else { assert false }
+    let form = interaction("{\"type\":5,\"data\":{\"custom_id\":\"ping:form\",\"components\":[{\"type\":18,\"component\":{\"custom_id\":\"note\",\"value\":\"hello\"}}]}}")?
+    if form is .Reply(reply) {
+        assert reply.content == "Your note: hello"
+        assert reply.ephemeral
+    } else { assert false }
+    let deferred = interaction("{\"type\":3,\"data\":{\"custom_id\":\"ping:actions\",\"values\":[\"defer\"]}}")?
+    assert deferred is .Defer { .. }
+}

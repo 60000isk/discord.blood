@@ -1,0 +1,111 @@
+namespace discord
+
+test "string menu occupies a row separate from buttons" {
+    let menu = SelectMenu { custom_id: "pick", options: [SelectOption { label: "Tea", value: "tea" }] }
+    let reply = Reply { menus: [menu], buttons: [Button { custom_id: "go", label: "Go" }] }
+    assert reply.valid()
+    let rows = std.json.Value.parse(message(reply))?.get("data")?.get("components")?
+    assert rows.len() == 2
+    let select = rows.at(1)?.get("components")?.at(0)?
+    assert select.get("type")?.as_u64() == .Some(3)
+    assert select.get("options")?.at(0)?.get("value")?.as_str() == .Some("tea")
+    let data = std.json.Value.parse("{\"type\":3,\"data\":{\"custom_id\":\"pick\",\"values\":[\"tea\",\"coffee\"]}}")?
+    let event = Event { kind: .InteractionCreate, data }
+    assert event.selected() == ["tea", "coffee"]
+}
+
+test "menu validation rejects invalid counts and colliding ids" {
+    let empty = Reply { menus: [SelectMenu { custom_id: "x", options: [] }] }
+    assert !empty.valid()
+    let menu = SelectMenu { custom_id: "x", options: [SelectOption { label: "A", value: "a" }] }
+    let reply = Reply { menus: [menu], buttons: [Button { custom_id: "x", label: "X" }] }
+    assert !reply.valid()
+}
+
+test "modal uses labels and reads submitted values by id" {
+    let modal = Modal { title: "Feedback", custom_id: "form", inputs: [
+        TextInput { label: "Say \"hi\"", custom_id: "comment", paragraph: true },
+    ] }
+    let packet = std.json.Value.parse(modal.callback()?)?
+    assert packet.get("type")?.as_u64() == .Some(9)
+    let row = packet.get("data")?.get("components")?.at(0)?
+    assert row.get("type")?.as_u64() == .Some(18)
+    assert row.get("component")?.get("style")?.as_u64() == .Some(2)
+    let data = std.json.Value.parse("{\"type\":5,\"data\":{\"custom_id\":\"form\",\"components\":[{\"type\":18,\"component\":{\"type\":4,\"custom_id\":\"comment\",\"value\":\"hello\"}}]}}")?
+    let event = Event { kind: .InteractionCreate, data }
+    assert event.input("comment") == .Some("hello")
+    assert event.input("missing") is .None
+}
+
+test "autocomplete registers only opted in text options and returns choices" {
+    let b = CommandBuilder.new("search", "Search")
+    b.add_autocomplete("query", "Query", true)?
+    b.add(.Boolean, "private", "Private", false)?
+    let options = std.json.Value.parse(b.build()?)?.get("options")?
+    assert options.at(0)?.get("autocomplete")?.as_bool() == .Some(true)
+    assert options.at(1)?.get_view("autocomplete") is .None
+    let data = std.json.Value.parse("{\"type\":4,\"data\":{\"options\":[{\"name\":\"query\",\"value\":\"ap\",\"focused\":true}]}}")?
+    let event = Event { kind: .InteractionCreate, data }
+    assert event.focused() == "query"
+    assert event.interaction_type() == 4
+    let result = std.json.Value.parse(autocomplete([Choice { name: "Apple", value: "apple" }])?)?
+    assert result.get("type")?.as_u64() == .Some(8)
+    assert result.get("data")?.get("choices")?.at(0)?.get("value")?.as_str() == .Some("apple")
+}
+
+fn complete_test(e: Event) -> Reply { Reply { content: e.text("id") } }
+fn deferred_test(e: Event) -> Action { .Defer { ephemeral: true, finish: complete_test } }
+
+test "defer posts one acknowledgement then patches original without authorization" {
+    let data = std.json.Value.parse("{\"id\":\"23\",\"application_id\":\"42\",\"type\":2,\"token\":\"test\"}")?
+    let event = Event { kind: .InteractionCreate, data }
+    let client = Client.new(1)
+    client.on(.InteractionCreate, deferred_test)
+    client.on(.InteractionCreate, deferred_test)
+    let limits = Limits {}
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/api/v10/interactions/23/test/callback", 204, "")
+        http.ClientStubCtrl.on_patch("/api/v10/webhooks/42/test/messages/@original", 200, "{}")
+        run_actions(mut limits, client, event, "fake")?
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2
+        assert requests[0].method is .Post
+        assert requests[1].method is .Patch
+        assert !requests[1].headers.contains("Authorization")
+        if requests[0].body is .Json { data: ack } {
+            assert ack == "{\"type\":5,\"data\":{\"flags\":64}}"
+        } else { assert false }
+        if requests[1].body is .Json { data: edit } {
+            assert edit == "{\"content\":\"23\",\"allowed_mentions\":{\"parse\":[]}}"
+        } else { assert false }
+    }
+}
+
+test "failed acknowledgement skips the edit" {
+    let data = std.json.Value.parse("{\"id\":\"23\",\"application_id\":\"42\",\"type\":2,\"token\":\"test\"}")?
+    let event = Event { kind: .InteractionCreate, data }
+    let limits = Limits {}
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/api/v10/interactions/23/test/callback", 400, "{}")
+        try {
+            respond(mut limits, event, deferred_test(event))?
+            assert false
+        } catch { Error.Status(status) => { assert status == 400 }, _ => ? }
+        assert http.ClientStubCtrl.requests().len() == 1
+    }
+}
+
+
+test "entity pickers omit string options and use the correct component type" {
+    let code: u64 = 5
+    for kind in [Picker.User, Picker.Role, Picker.Mentionable, Picker.Channel] {
+        let picker = SelectMenu.picker(kind, "pick", "Select")
+        let reply = Reply { menus: [picker] }
+        assert reply.valid()
+        let rows = std.json.Value.parse(message(reply))?.get("data")?.get("components")?
+        let item = rows.at(0)?.get("components")?.at(0)?
+        assert item.get("type")?.as_u64() == .Some(code)
+        assert item.get_view("options") is .None
+        code += 1
+    }
+}
