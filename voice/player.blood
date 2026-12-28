@@ -1,0 +1,86 @@
+namespace voice
+
+pub struct AudioPlayer {
+    tracks: Vec<Vec<u8>> = [],
+    size: u64 = 0,
+    volume: u8 = 100,
+    paused: bool = false,
+}
+
+pub fn AudioPlayer.new() -> AudioPlayer { AudioPlayer {} }
+
+pub fn AudioPlayer.enqueue(mut p: AudioPlayer, move wav: Vec<u8>) fails { discord.Error } {
+    if wav.len() < 44 || p.size + wav.len() > 67108864 || p.tracks.len() >= 32 {
+        fail discord.Error.Config
+    }
+    p.size += wav.len()
+    p.tracks.push(move wav)
+}
+
+pub fn AudioPlayer.play(mut p: AudioPlayer, move wav: Vec<u8>) fails { discord.Error } {
+    if wav.len() < 44 || wav.len() > 67108864 { fail discord.Error.Config }
+    p.stop()
+    p.enqueue(move wav)?
+}
+
+pub fn AudioPlayer.set_volume(mut p: AudioPlayer, percent: u8) fails { discord.Error } {
+    if percent > 100 { fail discord.Error.Config }
+    p.volume = percent
+}
+
+pub fn AudioPlayer.pause(mut p: AudioPlayer) { p.paused = true }
+pub fn AudioPlayer.resume(mut p: AudioPlayer) { p.paused = false }
+
+pub fn AudioPlayer.stop(mut p: AudioPlayer) {
+    p.tracks.clear()
+    p.size = 0
+    p.paused = false
+}
+
+fn prepare(handle: u64, player: AudioPlayer) needs { discord.Dave } fails { discord.Error } {
+    for track in player.tracks {
+        let _ = discord.Dave.step(handle, 101, track.view_of())?
+    }
+    let _ = discord.Dave.step(handle, 107, [player.volume])?
+    if player.paused { let _ = discord.Dave.step(handle, 103, [])? }
+}
+
+layer Playback(move player: AudioPlayer): discord.Dave needs { discord.Dave } {
+    fn open(user: u64, channel: u64) -> u64 fails { discord.Error } {
+        let handle = discord.Dave.open(user, channel)?
+        errdefer discord.Dave.close(handle)
+        prepare(handle, player)?
+        handle
+    }
+
+    fn close(handle: u64) { discord.Dave.close(handle) }
+
+    fn step(handle: u64, op: u32, input: [u8]) -> Vec<u8> fails { discord.Error } {
+        discord.Dave.step(handle, op, input)?
+    }
+}
+
+pub fn AudioPlayer.connect(move p: AudioPlayer, client: discord.Client, token: str)
+    needs { Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+    fails { discord.Error } {
+    if p.tracks.is_empty() { fail discord.Error.Config }
+    let bot = client.clone()
+    bot.playback = true
+    provide { Davey } {
+        provide { Playback(move p) } {
+            bot.login_with_dave(token)?
+        }
+    }
+}
+
+
+pub fn AudioPlayer.validate(p: AudioPlayer) needs { Native } fails { discord.Error } {
+    if p.tracks.is_empty() { fail discord.Error.Config }
+    provide { Davey } {
+        provide { Playback(p.clone()) } {
+            let id = discord.Dave.open(100, 200)?
+            defer discord.Dave.close(id)
+            let _ = discord.Dave.step(id, 106, [])?
+        }
+    }
+}

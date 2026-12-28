@@ -1,6 +1,6 @@
 # discord.blood
 
-Build Discord bots in Blood. Alpha 6 adds an optional [voice package](voice/README.md) with Davey for Discord DAVE sessions. The core package is 100% Blood and builds without Rust. The client uses Blood’s native WebSocket and HTTPS libraries. No Node.js, npm, public web server or tunnel is required.
+Build Discord bots in Blood. Alpha 7 adds a queued audio player, Opus encoding and encrypted UDP playback in the optional [voice package](voice/README.md). The core package is 100% Blood and builds without Rust. The client uses Blood’s native WebSocket and HTTPS libraries. No Node.js, npm, public web server or tunnel is required.
 
 ```blood
 fn command(event: discord.Event) -> discord.Action {
@@ -33,9 +33,9 @@ See the [complete bot](example/main.blood) for service requirements, environment
 | Target | Requirements | Example |
 | --- | --- | --- |
 | Core bot, REST, commands and Stage signaling | Blood and its native toolchain | `blood build ping.main -o bot.exe` |
-| Experimental regular voice connection | Blood plus Rust/Cargo to build the Davey bridge | `./voice/build.ps1` on Windows |
+| Experimental voice and audio playback | Blood, Rust/Cargo and CMake for Davey and libopus | `./voice/build.ps1` on Windows |
 
-Both packages ship from this repo. The optional voice example is muted and deafened. It negotiates DAVE sessions but does not stream audio. See the [voice quickstart](voice/README.md).
+Both packages ship from this repo. The voice demo stays muted unless you opt into playback. Run `./voice_bot.exe check clip.wav` offline, then `./voice_bot.exe play clip.wav` with your test bot configured. See the [voice quickstart](voice/README.md).
 
 ## Run the example
 
@@ -69,7 +69,7 @@ Package {
     name: "ping"
     entry: "ping.main"
     deps: [
-        Dep { name: "discord", source: .Git { url: "https://github.com/loserxxxxx/discord.blood.git", tag: "v1.0.0-alpha.6" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "discord", source: .Git { url: "https://github.com/loserxxxxx/discord.blood.git", tag: "v1.0.0-alpha.7" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
     grants: [
         Grant { via: ["discord", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -185,7 +185,7 @@ client.join_stage(discord.StageTarget { guild: guild_id, channel: stage_id })?
 
 This enables the voice state intent and requests a join on READY. Alternatively, with that intent enabled, return `.JoinStage { guild, channel }` or `.LeaveStage` from a regular event listener. The client checks the channel type, waits for both Gateway voice events, opens the voice WebSocket, performs IPv4 UDP discovery and negotiates a session. It emits `.StageConnected` upon receiving the session description and `.StageDisconnected` on teardown, including failed joins. One Stage per login. Voice sessions do not automatically resume.
 
-The bot stays muted and deafened. No audio is sent, recorded or decoded. Regular voice connections use the [optional Davey adapter](voice/README.md). Stage packet tests and a Windows loopback UDP check passed. A live Stage join has not been verified.
+The Stage example stays muted and deafened. No audio is sent, recorded or decoded in Stage mode. Regular voice connections use the [optional Davey adapter](voice/README.md). Stage packet tests and a Windows loopback UDP check passed. A live Stage join has not been verified.
 
 ## Gateway caches
 

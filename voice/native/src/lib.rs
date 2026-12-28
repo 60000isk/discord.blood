@@ -1,4 +1,5 @@
 //! Small C ABI around Davey. Sessions stay on the synchronous Blood voice loop's thread.
+mod audio;
 use davey::{DaveSession, ProposalsOperationType, DAVE_PROTOCOL_VERSION};
 use std::{
     cell::RefCell,
@@ -9,6 +10,7 @@ use std::{
 };
 
 struct Session {
+    player: audio::Player,
     dave: DaveSession,
     peers: HashSet<u64>,
 }
@@ -32,6 +34,7 @@ pub extern "C" fn db_open(user: u64, channel: u64) -> u64 {
             store.borrow_mut().insert(
                 id,
                 Session {
+                    player: audio::Player::default(),
                     dave,
                     peers: HashSet::from([user]),
                 },
@@ -55,6 +58,7 @@ impl Session {
     fn step(&mut self, op: u32, data: &[u8]) -> Option<Vec<u8>> {
         let d = &mut self.dave;
         match op {
+            100..=107 => return self.player.command(d, op, data),
             11 | 13 => {
                 let user = u64::from_be_bytes(data.try_into().ok()?);
                 if op == 11 {
@@ -126,7 +130,10 @@ pub unsafe extern "C" fn db_step(
     dst: *mut u8,
     cap: usize,
 ) -> i64 {
-    if (src.is_null() && len != 0) || dst.is_null() || len > 4 * 1024 * 1024 {
+    if (src.is_null() && len != 0)
+        || dst.is_null()
+        || len > (if op == 101 { 64 } else { 4 }) * 1024 * 1024
+    {
         return -1;
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -198,6 +205,52 @@ mod interop {
         buffer
     }
 
+    fn wav(channels: u16, rate: u32, frames: usize) -> Vec<u8> {
+        let mut data = std::io::Cursor::new(Vec::new());
+        let format = hound::WavSpec {
+            channels,
+            sample_rate: rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::new(&mut data, format).unwrap();
+        for i in 0..frames * usize::from(channels) {
+            // Short deterministic test impulses, no external audio.
+            w.write_sample(if i % 127 == 0 { 16000i16 } else { 0i16 })
+                .unwrap();
+        }
+        w.finalize().unwrap();
+        data.into_inner()
+    }
+
+    #[test]
+    fn rejects_invalid_sources_and_levels() {
+        let id = db_open(111, 222);
+        let mut out = [0u8; 8];
+        for (op, data) in [
+            (101, vec![0; 128]),
+            (101, wav(1, 44100, 960)),
+            (107, vec![101]),
+            (100, vec![1; 35]),
+            (102, vec![]),
+        ] {
+            assert_eq!(
+                unsafe {
+                    db_step(
+                        id,
+                        op,
+                        data.as_ptr(),
+                        data.len(),
+                        out.as_mut_ptr(),
+                        out.len(),
+                    )
+                },
+                -1
+            );
+        }
+        db_close(id);
+    }
+
     #[test]
     fn two_peers_exchange_frames() {
         // Act as the external sender, following the Davey session test protocol.
@@ -260,7 +313,92 @@ mod interop {
                 .unwrap();
             assert_eq!(decoded, frame);
         });
+        exercise_player(a, b);
         db_close(a);
         db_close(b);
+    }
+
+    fn exercise_player(a: u64, b: u64) {
+        use chacha20poly1305::{
+            aead::{Aead, Payload},
+            KeyInit, XChaCha20Poly1305, XNonce,
+        };
+        use std::net::UdpSocket;
+        let mut info = [0u8; 36];
+        info[..4].copy_from_slice(&987u32.to_be_bytes());
+        getrandom::fill(&mut info[4..]).unwrap();
+        packet(a, 100, &info);
+        packet(a, 101, &wav(1, 48000, 1920));
+        packet(a, 101, &wav(2, 48000, 400));
+        packet(a, 107, &[80]);
+        packet(a, 103, &[]);
+        assert!(packet(a, 102, &[]).is_empty());
+        packet(a, 104, &[]);
+        let transport = XChaCha20Poly1305::new_from_slice(&info[4..]).unwrap();
+        let mut decoder = opus::Decoder::new(48000, opus::Channels::Stereo).unwrap();
+        let sockets = std::env::var_os("DISCORD_TEST_LOOPBACK").map(|_| {
+            let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            rx.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            (tx, rx)
+        });
+        let mut previous: Option<(u16, u32)> = None;
+        for index in 0..8u32 {
+            let mut data = packet(a, 102, &[]);
+            if let Some((tx, rx)) = &sockets {
+                tx.send_to(&data, rx.local_addr().unwrap()).unwrap();
+                let mut buf = [0u8; 2048];
+                let (n, from) = rx.recv_from(&mut buf).unwrap();
+                assert_eq!(from, tx.local_addr().unwrap());
+                data = buf[..n].to_vec();
+            }
+            assert_eq!(&data[..2], &[0x80, 0x78]);
+            assert_eq!(&data[8..12], &info[..4]);
+            let seq = u16::from_be_bytes(data[2..4].try_into().unwrap());
+            let ts = u32::from_be_bytes(data[4..8].try_into().unwrap());
+            if let Some((s, t)) = previous {
+                assert_eq!(seq, s.wrapping_add(1));
+                assert_eq!(ts, t.wrapping_add(960));
+            }
+            previous = Some((seq, ts));
+            let last = data.len() - 4;
+            let mut nonce = XNonce::default();
+            nonce[..4].copy_from_slice(&data[last..]);
+            assert_eq!(&nonce[..4], &index.to_be_bytes());
+            let sealed = transport
+                .decrypt(
+                    &nonce,
+                    Payload {
+                        msg: &data[12..last],
+                        aad: &data[..12],
+                    },
+                )
+                .unwrap();
+            let encoded = SESSIONS.with(|sessions| {
+                sessions
+                    .borrow_mut()
+                    .get_mut(&b)
+                    .unwrap()
+                    .dave
+                    .decrypt(100, davey::MediaType::AUDIO, &sealed)
+                    .unwrap()
+            });
+            if index >= 3 {
+                assert_eq!(encoded, [0xf8, 0xff, 0xfe]);
+            }
+            let mut decoded = [0i16; 1920];
+            assert_eq!(decoder.decode(&encoded, &mut decoded, false).unwrap(), 960);
+            if index == 0 {
+                assert!(decoded.iter().any(|s| *s != 0));
+            }
+        }
+        assert!(packet(a, 102, &[]).is_empty());
+        packet(a, 101, &wav(1, 48000, 960));
+        packet(a, 105, &[]);
+        assert!(packet(a, 102, &[]).is_empty());
+        packet(a, 101, &wav(1, 48000, 960));
+        packet(a, 106, &[]);
+        assert!(packet(a, 102, &[]).is_empty());
     }
 }

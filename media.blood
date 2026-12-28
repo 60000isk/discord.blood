@@ -1,0 +1,78 @@
+namespace discord
+
+// The core schedules opaque packets only. Encoding and encryption belong to the optional driver.
+@derive(Copy)
+struct Media {
+    remote: std.sys.SocketAddr = std.sys.SocketAddr.unspecified(0),
+    ssrc: u32 = 0,
+    next: u64 = 0,
+    speaking: bool = false,
+    paused: bool = false,
+}
+
+fn transport_config(ssrc: u32, packet: std.json.Value) -> std.bytes.Bytes fails { Error } {
+    let data = packet.get("d") ?? fail Error.Gateway
+    let key = data.get("secret_key") ?? fail Error.Gateway
+    if !key.is_array() || key.len() != 32 { fail Error.Gateway }
+    let config = std.bytes.Bytes.new()
+    config.push_u32_be(ssrc)
+    let i: u64 = 0
+    while i < 32 {
+        let item = key.at(i) ?? fail Error.Gateway
+        let octet = item.as_u64() ?? fail Error.Gateway
+        if octet > 255 { fail Error.Gateway }
+        config.push_byte(octet.to_u8())
+        i += 1
+    }
+    config
+}
+
+fn speaking_packet(ssrc: u32, on: bool) -> str {
+    let mode: u64 = if on { 1 } else { 0 }
+    "{\"op\":5,\"d\":{\"speaking\":$mode,\"delay\":0,\"ssrc\":$ssrc}}"
+}
+
+fn advance_audio(mut media: Media, now: u64) -> bool {
+    if now < media.next { return false }
+    // Never send a backlog of packets after a slow synchronous handler.
+    if media.next == 0 || now - media.next >= 20000000 {
+        media.next = now + 20000000
+    } else { media.next += 20000000 }
+    true
+}
+
+fn player_control(mut media: Media, handle: u64, control: AudioControl) needs { Dave } fails { Error } {
+    match control {
+        .Pause => { let _ = Dave.step(handle, 103, [])?
+            media.paused = true },
+        .Resume => { let _ = Dave.step(handle, 104, [])?
+            media.paused = false },
+        .Skip => { let _ = Dave.step(handle, 105, [])? },
+        .Stop => { let _ = Dave.step(handle, 106, [])?
+            media.paused = false },
+        .Volume(level) => {
+            if level <= 100 { let _ = Dave.step(handle, 107, [level])? }
+        },
+    }
+}
+
+fn media_tick(mut media: Media, handle: u64, mut socket: http.WsConn, fd: std.os.Fd)
+    -> Option<EventType> needs { Dave, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { Error } {
+    let now = std.sys.Clock.now()
+    if !advance_audio(mut media, now) { return .None }
+    let bytes = Dave.step(handle, 102, [])?
+    let on = !bytes.is_empty()
+    let changed = media.speaking != on
+    if changed {
+        socket.send_text(speaking_packet(media.ssrc, on), now + 1000000000) ?? fail Error.Transport
+        media.speaking = on
+    }
+    if on {
+        let sent = std.sys.Net.send_to(fd, media.remote, bytes.view_of()) ?? fail Error.Transport
+        if sent != bytes.len() { fail Error.Transport }
+    }
+    if !changed { return .None }
+    if on { return .Some(.AudioPlaying) }
+    if media.paused { return .Some(.AudioPaused) }
+    .Some(.AudioIdle)
+}

@@ -1,0 +1,47 @@
+namespace discord
+
+test "media clock paces frames without bursts after a slow callback" {
+    let stream = Media {}
+    assert advance_audio(mut stream, 1)
+    assert !advance_audio(mut stream, 19000000)
+    assert advance_audio(mut stream, 20000001)
+    assert advance_audio(mut stream, 500000000)
+    assert !advance_audio(mut stream, 500000001)
+    assert stream.next == 520000000
+}
+
+test "only explicit playback requests unmute and receive stays disabled" {
+    let normal = std.json.Value.parse(stage_request("10", .Some("11"))?)?.get("d")?
+    let audio = std.json.Value.parse(stage_request("10", .Some("11"), true)?)?.get("d")?
+    assert normal.get("self_mute")?.as_bool() == .Some(true)
+    assert audio.get("self_mute")?.as_bool() == .Some(false)
+    assert audio.get("self_deaf")?.as_bool() == .Some(true)
+    assert speaking_packet(25, true) == "{\"op\":5,\"d\":{\"speaking\":1,\"delay\":0,\"ssrc\":25}}"
+    assert speaking_packet(25, false).contains("\"speaking\":0")
+}
+
+test "transport requires exactly 32 key bytes and prefixes the SSRC" {
+    let packet = std.json.Value.parse("{\"d\":{\"secret_key\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]}}")?
+    let bytes = transport_config(258, packet)?
+    assert bytes.len() == 36
+    assert bytes.view_of()[2] == 1 && bytes.view_of()[3] == 2
+    assert bytes.view_of()[35] == 31
+    let rejected = try {
+        let _ = transport_config(1, std.json.Value.parse("{\"d\":{\"secret_key\":[1]}}")?)?
+        false
+    } catch { Error.Gateway => true, _ => ? }
+    assert rejected
+}
+
+test "pause resume and stop change playback status" {
+    provide { TestDave } {
+        let media = Media {}
+        player_control(mut media, 1, .Pause)?
+        assert media.paused
+        player_control(mut media, 1, .Resume)?
+        assert !media.paused
+        player_control(mut media, 1, .Pause)?
+        player_control(mut media, 1, .Stop)?
+        assert !media.paused
+    }
+}

@@ -2,6 +2,8 @@ namespace discord
 
 // Only one pending or connected Stage per login. Never put voice tokens in the public cache.
 struct Voice {
+    controls: Vec<AudioControl> = [],
+    playback: bool = false,
     encrypted: bool = false,
     user: str = "",
     guild: str = "",
@@ -13,11 +15,12 @@ struct Voice {
     changed: bool = false,
 }
 
-fn stage_request(guild: str, channel: Option<str>) -> str fails { Error } {
+fn stage_request(guild: str, channel: Option<str>, playback: bool = false) -> str fails { Error } {
     let _ = checked(guild)?
     if channel is .Some(id) { let _ = checked(id)? }
+    let mute = std.json.encode(!playback)
     let target = std.json.encode(channel)
-    "{\"op\":4,\"d\":{\"guild_id\":\"$guild\",\"channel_id\":$target,\"self_mute\":true,\"self_deaf\":true}}"
+    "{\"op\":4,\"d\":{\"guild_id\":\"$guild\",\"channel_id\":$target,\"self_mute\":$mute,\"self_deaf\":true}}"
 }
 
 fn stage_channel(data: std.json.Value, guild: str, channel: str) -> bool {

@@ -1,5 +1,6 @@
 # Run from any directory after blood pkg fetch. No Discord credentials needed.
 $ErrorActionPreference = 'Stop'
+if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) { throw 'Install CMake and add it to PATH to build libopus.' }
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $manifest = 'voice/native/Cargo.toml'

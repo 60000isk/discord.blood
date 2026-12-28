@@ -26,7 +26,7 @@ fn select_udp(reply: std.bytes.Bytes, ssrc: u32) -> str fails { Error } {
     "{\"op\":1,\"d\":{\"protocol\":\"udp\",\"data\":{\"address\":\"$addr\",\"port\":$port,\"mode\":\"aead_xchacha20_poly1305_rtpsize\"}}}"
 }
 
-fn discover(fd: std.os.Fd, ready: std.json.Value) -> str
+fn discover(fd: std.os.Fd, ready: std.json.Value, mut media: Media) -> str
     needs { std.sys.Net, std.sys.Clock } fails { Error } {
     let host = string_field(ready, "ip")
     let ip = std.sys.Ipv4Addr.parse(host) ?? fail Error.Gateway
@@ -40,6 +40,8 @@ fn discover(fd: std.os.Fd, ready: std.json.Value) -> str
     let modes = ready.get("modes") ?? fail Error.Gateway
     if !modes.encode().contains("\"aead_xchacha20_poly1305_rtpsize\"") { fail Error.Gateway }
     let addr = std.sys.SocketAddr.v4(ip, number.to_u16())
+    media.remote = addr
+    media.ssrc = ssrc.to_u32()
     std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(0)) ?? fail Error.Transport
     std.sys.Net.set_nonblocking(fd, true) ?? fail Error.Transport
     let packet = discovery_packet(ssrc.to_u32())

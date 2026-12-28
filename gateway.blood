@@ -109,7 +109,8 @@ fn read_step(mut conn: http.WsConn, mut state: Session, token: str, intents: u64
     let now = std.sys.Clock.now()
     if now >= state.deadline && state.interval == 0 { fail Error.Transport }
     if now >= state.deadline { return heartbeat(mut state, now, true)? }
-    let deadline = if slice && state.deadline > now + 200000000 { now + 200000000 } else { state.deadline }
+    let tick: u64 = if state.voice.playback { 3000000 } else { 200000000 }
+    let deadline = if slice && state.deadline > now + tick { now + tick } else { state.deadline }
     let result = try { conn.next_event(deadline)? } catch {
         http.WsConnError.Transport(http.FetchError.Timeout {}) => {
             if deadline < state.deadline { return .Skip }
@@ -252,6 +253,9 @@ fn pump(mut conn: http.WsConn, mut state: Session, c: Client, token: str, jitter
                         .JoinVoice { guild, channel } => {
                             request_join(mut conn, mut state, c, token, StageTarget { guild: guild.clone(), channel: channel.clone() }, true)?
                         },
+                        .Audio(control) => {
+                            if state.voice.playback { state.voice.controls.push(control) }
+                        },
                         .LeaveVoice => { if state.voice.encrypted { state.voice.changed = true } },
                         .LeaveStage => { if !state.voice.guild.is_empty() { state.voice.changed = true } },
                         _ => (),
@@ -276,10 +280,12 @@ fn request_join(mut conn: http.WsConn, mut state: Session, c: Client, token: str
     let info = execute_operation(mut state.limits, token, .Channel(target.channel.clone()))?
     let expected: u64 = if encrypted { 2 } else { 13 }
     if !channel_matches(info, target.guild, target.channel, expected) { fail Error.Config }
-    let payload = stage_request(target.guild, .Some(target.channel.clone()))?
+    let playback = encrypted && c.playback
+    let payload = stage_request(target.guild, .Some(target.channel.clone()), playback)?
     conn.send_text(payload, std.sys.Clock.now() + 5000000000) ?? fail Error.Reconnect
     state.voice.guild = target.guild.clone()
     state.voice.channel = target.channel.clone()
+    state.voice.playback = playback
     state.voice.encrypted = encrypted
     state.voice.expires = std.sys.Clock.now() + 15000000000
 }
