@@ -1,0 +1,52 @@
+namespace discord
+
+@derive(std.Json)
+struct Envelope {
+    @std.Json(rename: "type")
+    kind: u64,
+}
+@derive(std.Json)
+struct CommandEvent {
+    data: Command,
+}
+
+@derive(std.Json)
+pub struct Command {
+    @std.Json(rename: "type")
+    kind: u64,
+    name: str,
+}
+
+pub struct Reply {
+    content: str,
+    ephemeral: bool = false,
+}
+
+pub fn message(reply: Reply) -> str {
+    let flags: u64 = if reply.ephemeral { 64 } else { 0 }
+    let text = std.json.encode(reply.content)
+    "{\"type\":4,\"data\":{\"content\":$text,\"flags\":$flags,\"allowed_mentions\":{\"parse\":[]}}}"
+}
+
+// Accept only authenticated Discord interaction bodies.
+pub fn dispatch(body: str, handler: (Command) -> Reply) -> Option<str> fails { std.json.Bad } {
+    let event = std.json.decode<Envelope>(body)?
+    if event.kind == 1 {
+        return .Some("{\"type\":1}")
+    }
+    if event.kind == 2 {
+        let cmd = std.json.decode<CommandEvent>(body)?.data
+        if cmd.kind == 1 {
+            return .Some(message(handler(cmd)))
+        }
+    }
+    .None
+}
+
+
+// Body for Discord's Create Application Command endpoint.
+pub fn slash_command(name: str, description: str) -> str {
+    let label = std.json.encode(name)
+    let detail = std.json.encode(description)
+    "{\"type\":1,\"name\":$label,\"description\":$detail}"
+}

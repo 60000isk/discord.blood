@@ -1,0 +1,45 @@
+namespace discord
+
+fn route(cmd: Command) -> Reply {
+    if cmd.name == "ping" {
+        return Reply { content: "Pong!" }
+    }
+    Reply { content: "Unknown command", ephemeral: true }
+}
+
+test "Discord endpoint verification" {
+    let result = dispatch("{\"type\":1}", route)?
+    assert result is .Some(_)
+    assert (result ?? "") == "{\"type\":1}"
+}
+
+test "slash ping" {
+    let body = "{\"id\":\"123\",\"type\":2,\"data\":{\"type\":1,\"name\":\"ping\"}}"
+    let result = dispatch(body, route)?
+    assert (result ?? "") == "{\"type\":4,\"data\":{\"content\":\"Pong!\",\"flags\":0,\"allowed_mentions\":{\"parse\":[]}}}"
+}
+
+test "unknown commands are private and mentions disabled" {
+    let body = "{\"type\":2,\"data\":{\"type\":1,\"name\":\"other\"}}"
+    let result = dispatch(body, route)?
+    assert (result ?? "") == "{\"type\":4,\"data\":{\"content\":\"Unknown command\",\"flags\":64,\"allowed_mentions\":{\"parse\":[]}}}"
+}
+
+test "component and user actions bypass slash handler" {
+    assert dispatch("{\"type\":3,\"data\":{\"custom_id\":\"ok\"}}", route)? is .None
+    assert dispatch("{\"type\":2,\"data\":{\"type\":2,\"name\":\"ping\"}}", route)? is .None
+}
+
+test "replies escape quotes and newlines" {
+    let json = message(Reply { content: "\"hey\"\n@everyone" })
+    assert json == "{\"type\":4,\"data\":{\"content\":\"\\\"hey\\\"\\n@everyone\",\"flags\":0,\"allowed_mentions\":{\"parse\":[]}}}"
+}
+
+test "registration payload" {
+    assert slash_command("ping", "Check latency") == "{\"type\":1,\"name\":\"ping\",\"description\":\"Check latency\"}"
+}
+
+test "invalid json fails before routing" {
+    let result = dispatch("{", route) ?? .Some("invalid")
+    assert (result ?? "") == "invalid"
+}

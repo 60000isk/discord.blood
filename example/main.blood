@@ -1,0 +1,20 @@
+namespace ping
+
+fn route(cmd: discord.Command) -> discord.Reply {
+    if cmd.name == "ping" {
+        return discord.Reply { content: "Pong!" }
+    }
+    discord.Reply { content: "Unknown command", ephemeral: true }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    let body = buf.to_str()?
+    if body.is_empty() {
+        std.sys.Stdio.write_out(discord.slash_command("ping", "Check the bot"))?
+    } else {
+        let result = discord.dispatch(body, route)?
+        std.sys.Stdio.write_out(result ?? "null")?
+    }
+}
